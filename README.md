@@ -1,6 +1,8 @@
 <div align="center">
 
-# Antigravity+ (`angrplus`)
+<img src="docs/banner.svg" width="100%" alt="Antigravity+ — runtime patch, custom models, plugins and UI" />
+
+<br />
 
 <p align="center">
   <strong>Custom models, plugins and refined UI for Google Antigravity</strong>

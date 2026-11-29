@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="title desc">
+<title id="title">Antigravity+</title><desc id="desc">A runtime patch for Google Antigravity. Custom models, plugins and interface controls.</desc>
+<rect width="1280" height="320" rx="16" fill="#151a22"/>
+<path d="M640 0v320M0 268h1280" stroke="#2c3544"/>
+<g font-family="Segoe UI,Arial,sans-serif">
+<circle cx="63" cy="57" r="5" fill="#a4bbeb"/><text x="81" y="63" fill="#9eabc1" font-size="16">ewnry / angrplus</text>
+<text x="54" y="155" fill="#e7ecf5" font-size="69" font-weight="700" letter-spacing="-3.2">Antigravity<tspan fill="#a4bbeb">+</tspan></text>
+<text x="58" y="200" fill="#a9b4c7" font-size="21">Your Antigravity. Extended.</text>
+<text x="59" y="247" fill="#7f90ac" font-size="13">A runtime patch for Google Antigravity</text>
+<text x="59" y="299" fill="#a9b4c7" font-size="13">CUSTOM MODELS / PLUGINS / UI</text>
+<text x="688" y="55" fill="#a9b4c7" font-size="13">Built into the app you already use.</text>
+<rect x="680" y="78" width="546" height="148" rx="8" fill="#1b2230" stroke="#36435a"/>
+<path d="M680 112h546" stroke="#36435a"/>
+<circle cx="700" cy="95" r="3" fill="#65748d"/><circle cx="712" cy="95" r="3" fill="#65748d"/><circle cx="724" cy="95" r="3" fill="#65748d"/>
+<text x="744" y="100" fill="#a9b4c7" font-size="12">Antigravity / app.asar</text>
+<rect x="1124" y="87" width="85" height="17" rx="4" fill="#2d3e5d"/><text x="1135" y="99" fill="#bacdf4" font-size="10">PATCHED</text>
+<rect x="704" y="141" width="122" height="49" rx="5" fill="#222e43" stroke="#485d80"/>
+<text x="722" y="170" fill="#d4e1fa" font-size="15" font-weight="600">+ runtime</text>
+<path d="M827 166h36m-5-5 5 5-5 5" fill="none" stroke="#8ba9db" stroke-width="1.5"/>
+<rect x="878" y="133" width="94" height="65" rx="5" fill="#252e3d"/><rect x="985" y="133" width="94" height="65" rx="5" fill="#252e3d"/><rect x="1092" y="133" width="109" height="65" rx="5" fill="#252e3d"/>
+<path d="M916 145h17m-17 5h12m-12 5h17" stroke="#a4bbeb" stroke-width="1.5" stroke-linecap="round"/>
+<path d="M1026 144h10v6h5v8h-20v-8h5Z" fill="none" stroke="#a4bbeb" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M1135 146h23m-23 6h23m-23 6h23m-17-15v6m10 0v6m-5 0v6" fill="none" stroke="#a4bbeb" stroke-width="1.5"/>
+<text x="894" y="183" fill="#d2dbeb" font-size="12">Models</text><text x="1014" y="183" fill="#d2dbeb" font-size="12">Plugins</text><text x="1139" y="183" fill="#d2dbeb" font-size="12">UI</text>
+<text x="688" y="299" fill="#a9b4c7" font-size="13">TYPESCRIPT / ELECTRON / LOCAL PROXY</text>
+</g></svg>
