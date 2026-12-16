@@ -1,6 +1,6 @@
 {
-  "version": "2.1.20",
+  "version": "2.1.21",
   "testedAppVersions": [
-    "2.35.2"
+    "2.41.1"
   ]
 }

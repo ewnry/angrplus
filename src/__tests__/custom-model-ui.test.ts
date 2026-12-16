@@ -3,11 +3,12 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { runInContext } from 'node:vm';
 import { JSDOM } from 'jsdom';
-import ts from 'typescript';
+import { buildSync } from 'esbuild';
 
-const preload = ts.transpileModule(readFileSync(resolve('src/customPreload.ts'), 'utf8'), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-}).outputText;
+const preload = buildSync({
+  entryPoints: [resolve('src/customPreload.ts')], bundle: true, write: false, platform: 'browser',
+  target: 'es2020', format: 'cjs', external: ['electron'], logLevel: 'silent',
+}).outputFiles[0].text;
 const model = {
   name: 'models/primary',
   displayName: 'Primary',
@@ -115,6 +116,7 @@ async function fixture(
   const context = dom.getInternalVMContext();
   Object.assign(context, {
     exports: {},
+    module: { exports: {} },
     require: (id: string) => {
       if (id !== 'electron') throw new Error(`Sandbox dependency: ${id}`);
       return { ipcRenderer: { invoke } };

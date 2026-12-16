@@ -108,13 +108,115 @@ export function deleteProfile(id:string): void {
   const store=loadStore(); if (!store.profiles.some(entry=>entry.id===id)) throw new Error('Connection no longer exists');
   store.profiles=store.profiles.filter(entry=>entry.id!==id); if (store.activeId===id) store.activeId=null; writeStore(store);
 }
+let systemProxyCache: { at: number; value: string | null } | null = null;
+let electronProxyCache: { at: number; value: string | null } | null = null;
+let electronProxyInflight: Promise<string | null> | null = null;
+const agentCache = new Map<string, any>();
+
+function normalizeProxyUrl(raw: string): string | null {
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol === 'socks:') { u.protocol = 'socks5:'; }
+    if (!['http:', 'https:', 'socks4:', 'socks4a:', 'socks5:', 'socks5h:'].includes(u.protocol)) return null;
+    if ((u.hostname === '127.0.0.1' || u.hostname === 'localhost') && u.port === '50999') return null;
+    return u.toString().replace(/\/$/, '');
+  } catch {
+    return null;
+  }
+}
+
+export function parseChromiumProxyString(pacResult: string): string | null {
+  for (const part of String(pacResult || '').split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed || /^DIRECT$/i.test(trimmed)) return null;
+    const m = /^(PROXY|HTTPS|SOCKS5|SOCKS4|SOCKS)\s+([^\s;]+)$/i.exec(trimmed);
+    if (!m) continue;
+    const kind = m[1].toUpperCase();
+    const hostPort = m[2];
+    const scheme = kind === 'HTTPS' ? 'https' : kind === 'SOCKS4' ? 'socks4' : (kind === 'SOCKS5' || kind === 'SOCKS') ? 'socks5' : 'http';
+    const normalized = normalizeProxyUrl(/^[a-z]+:\/\//i.test(hostPort) ? hostPort : `${scheme}://${hostPort}`);
+    if (normalized) return normalized;
+  }
+  return null;
+}
+
+export function warmSystemProxy(targetUrl = 'https://daily-cloudcode-pa.googleapis.com'): Promise<string | null> {
+  const now = Date.now();
+  if (electronProxyCache && now - electronProxyCache.at < 15000) return Promise.resolve(electronProxyCache.value);
+  if (electronProxyInflight) return electronProxyInflight;
+  let resolveProxyFn: ((url: string) => Promise<string>) | undefined;
+  try {
+    const electron = require('electron');
+    if (typeof electron?.session?.defaultSession?.resolveProxy === 'function') {
+      resolveProxyFn = (url: string) => electron.session.defaultSession.resolveProxy(url);
+    }
+  } catch {
+    /* electron session unavailable in unit tests */
+  }
+  if (!resolveProxyFn) return Promise.resolve(null);
+  electronProxyInflight = Promise.race([
+    resolveProxyFn(targetUrl).then((res) => parseChromiumProxyString(res)).catch(() => null),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+  ]).then((value) => {
+    electronProxyCache = { at: Date.now(), value };
+    return value;
+  }).finally(() => {
+    electronProxyInflight = null;
+  });
+  return electronProxyInflight;
+}
+
+function getCachedProxyAgent(endpoint: string): any {
+  let agent = agentCache.get(endpoint);
+  if (agent) return agent;
+  agent = /^socks/i.test(endpoint) ? new SocksProxyAgent(endpoint) : new HttpsProxyAgent(endpoint);
+  if (agentCache.size >= 16) agentCache.delete(agentCache.keys().next().value!);
+  agentCache.set(endpoint, agent);
+  return agent;
+}
+
+/** Mirrors the official app: honour the OS / Electron / environment proxy when no explicit profile is active. */
+export function systemProxyUrl(): string | null {
+  const now = Date.now();
+  const env = process.env;
+  const fromEnv = env.HTTPS_PROXY || env.https_proxy || env.ALL_PROXY || env.all_proxy || env.HTTP_PROXY || env.http_proxy;
+  if (fromEnv) return normalizeProxyUrl(fromEnv);
+  if (electronProxyCache && now - electronProxyCache.at < 30000) return electronProxyCache.value;
+  void warmSystemProxy();
+  if (systemProxyCache && now - systemProxyCache.at < 30000) return systemProxyCache.value;
+  let value: string | null = null;
+  if (process.platform === 'win32') {
+    try {
+      const out: string = require('node:child_process').execFileSync('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'], { encoding: 'utf8', timeout: 2000, windowsHide: true });
+      const enabled = /ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(out);
+      const server = /ProxyServer\s+REG_SZ\s+(.+)/i.exec(out)?.[1]?.trim();
+      if (enabled && server) {
+        const map: Record<string, string> = {};
+        for (const part of server.split(';')) {
+          const eq = part.indexOf('=');
+          if (eq === -1) map[''] = part; else map[part.slice(0, eq).toLowerCase()] = part.slice(eq + 1);
+        }
+        const pick = map.https || map[''] || map.http;
+        if (pick) value = /^[a-z][a-z0-9+.-]*:\/\//i.test(pick) ? pick : `http://${pick}`;
+        else if (map.socks) value = `socks5://${map.socks}`;
+      }
+    } catch { /* no system proxy readable: stay direct */ }
+  }
+  if (value) value = normalizeProxyUrl(value);
+  systemProxyCache = { at: now, value };
+  return value;
+}
 export function requestGoogle(urlValue: string | URL, options: https.RequestOptions, callback: (res:http.IncomingMessage)=>void): http.ClientRequest {
   const url = new URL(urlValue.toString());
   const host = url.hostname.toLowerCase();
   const route = HOSTS[host];
   if (!route || url.protocol !== 'https:') return https.request(url,options,callback);
   const cfg = readSettings();
-  if (cfg.mode === 'direct') return https.request(url,options,callback);
+  if (cfg.mode === 'direct') {
+    const system = systemProxyUrl();
+    if (!system) return https.request(url,options,callback);
+    return https.request(url,{...options,agent:getCachedProxyAgent(system)},callback);
+  }
   if (cfg.mode === 'relay') {
     const base = new URL(cfg.endpoint + '/');
     const target = new URL(`relay/${route}${url.pathname}${url.search}`,base);
@@ -123,6 +225,5 @@ export function requestGoogle(urlValue: string | URL, options: https.RequestOpti
     for (const key of Object.keys(headers)) if (key.toLowerCase()==='host') delete headers[key];
     return https.request(target,{...options,headers,rejectUnauthorized:true},callback);
   }
-  const agent = cfg.mode === 'http' ? new HttpsProxyAgent(cfg.endpoint) : new SocksProxyAgent(cfg.endpoint);
-  return https.request(url,{...options,agent},callback);
+  return https.request(url,{...options,agent:getCachedProxyAgent(cfg.endpoint)},callback);
 }

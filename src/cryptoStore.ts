@@ -1,5 +1,6 @@
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const { safeStorage, app } = require('electron');
+import * as electron from 'electron';
+const app = electron.app;
+const getSafeStorage = () => ('safeStorage' in electron ? (electron as any).safeStorage : undefined);
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomBytes, createCipheriv, createDecipheriv } from 'crypto';
@@ -47,6 +48,7 @@ export function backupFile(filePath: string): void {
  */
 export function isEncryptionAvailable(): boolean {
   try {
+    const safeStorage = getSafeStorage();
     return !!(safeStorage && safeStorage.isEncryptionAvailable());
   } catch (_e) {
     return false;
@@ -61,7 +63,7 @@ export function encryptString(plainText: string): string {
 
   if (isEncryptionAvailable()) {
     try {
-      const buffer = safeStorage.encryptString(plainText);
+      const buffer = getSafeStorage().encryptString(plainText);
       return 'enc:' + buffer.toString('base64');
     } catch (err) {
       console.error('[CryptoStore] safeStorage encryption failed; using local authenticated encryption.');
@@ -95,7 +97,7 @@ export function decryptString(encryptedText: string): string {
     if (isEncryptionAvailable()) {
       try {
         const buffer = Buffer.from(base64Data, 'base64');
-        return safeStorage.decryptString(buffer);
+        return getSafeStorage().decryptString(buffer);
       } catch (err) {
         console.error('[CryptoStore] safeStorage decryption failed:', err);
         return 'DECRYPTION_FAILED';

@@ -74,6 +74,7 @@ function fixture(fixed = true) {
     fs: {},
     path,
     electron: { app: { getAppPath: () => directory } },
+    './safeLog': { __esModule: true, default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } },
     'electron-log': { info: vi.fn(), error: vi.fn() },
     './proxy/shared': {
       startCleanupInterval,
@@ -83,6 +84,7 @@ function fixture(fixed = true) {
       translatedToolCalls: new Map(),
       modelReasoningContent: new Map(),
     },
+    './logCollector': { installLogCollector: vi.fn() },
     './proxy/modelUtils': {},
     './proxy/customRequest': { stopCustomRequests: vi.fn(), getProxyMetrics: () => ({ requests: 0 }) },
     './messageRevisions': messageRevisions,

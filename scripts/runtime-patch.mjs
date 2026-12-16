@@ -213,6 +213,10 @@ function patchLanguageServer(bytes) {
       start: args.parent.parent.end,
       text: `
         if (${LOCAL_URL}) {
+            const cloudCodeIndex = args.indexOf('--cloud_code_endpoint');
+            if (cloudCodeIndex >= 0 && typeof args[cloudCodeIndex + 1] === 'string' && args[cloudCodeIndex + 1].startsWith('https://')) {
+                require('./modelPatch/proxy').setUpstreamCloudCodeEndpoint(args[cloudCodeIndex + 1]);
+            }
             for (const flag of ['--api_server_url', '--cloud_code_endpoint', '--inference_api_server_url']) {
                 const index = args.indexOf(flag);
                 if (index >= 0) args[index + 1] = ${LOCAL_URL};
@@ -221,6 +225,7 @@ function patchLanguageServer(bytes) {
         }`,
     });
   } else {
+    let vendorCloudCodeEndpoint = null;
     for (const flag of ['--api_server_url', '--cloud_code_endpoint']) {
       const entry = one(
         file,
@@ -232,7 +237,11 @@ function patchLanguageServer(bytes) {
       if (!value || !ts.isStringLiteral(value) || !value.text.startsWith('https://')) {
         unsupported(file, `${flag} must have a literal HTTPS vendor endpoint`);
       }
+      if (flag === '--cloud_code_endpoint') vendorCloudCodeEndpoint = value.getText(tree);
       edits.push({ start: value.getStart(tree), end: value.end, text: `(${LOCAL_URL} || ${value.getText(tree)})` });
+    }
+    if (vendorCloudCodeEndpoint) {
+      edits.push({ start: args.parent.parent.end, text: `\n        if (${LOCAL_URL}) require('./modelPatch/proxy').setUpstreamCloudCodeEndpoint(${vendorCloudCodeEndpoint});` });
     }
     const inference = matching(fn.body, (node) => ts.isStringLiteral(node) && node.text === '--inference_api_server_url');
     if (inference.length) {

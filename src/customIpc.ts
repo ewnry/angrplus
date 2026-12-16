@@ -40,7 +40,12 @@ export function registerCustomModelHandlers(): void {
   const saveChannelState = (state: object) => require('node:fs').writeFileSync(channelStatePath, JSON.stringify(state, null, 2));
   handle('plus-channels:status', () => { const state = readChannelState(); return { success: true, show: state.shownVersion !== channelVersion(), opened: state.opened || {} }; });
   handle('plus-channels:open', async (key: string) => {
-    const links: Record<string, string> = { angrplus: 'https://t.me/AnGrPlus', unixmk: 'https://t.me/unixmk' };
+    const links: Record<string, string> = {
+      bylmen1_Folk: 'https://github.com/bylmen1_Folk',
+      ewnry: 'https://t.me/ewnry',
+      angrplus: 'https://t.me/AnGrPlus',
+      unixmk: 'https://t.me/unixmk',
+    };
     if (!Object.prototype.hasOwnProperty.call(links, key)) throw new Error('Unknown channel');
     await shell.openExternal(links[key]); const state = readChannelState(); state.opened = { ...state.opened, [key]: true }; saveChannelState(state); return { success: true };
   });
@@ -216,8 +221,19 @@ export function registerCustomModelHandlers(): void {
     /* plusUpdater mock missing in unit tests */
   }
 
+  handle('proxy:set-active-model', (label: unknown) => {
+    if (typeof label === 'string') {
+      try {
+        require('./proxy').setActiveSelectedModelHint?.(label);
+      } catch {
+        /* ignore */
+      }
+    }
+    return { success: true };
+  });
+
   handle('pool:get-status', async () => {
-    if (!accountPool) return { success: false, accounts: [], autoHotswap: true, combineLimits: true };
+    if (!accountPool) return { success: false, accounts: [], autoHotswap: false, combineLimits: false };
     const cfg = accountPool.loadPoolConfig();
     let summary = null;
     try {
@@ -226,6 +242,14 @@ export function registerCustomModelHandlers(): void {
       summary = res.summary;
     } catch {
       /* ignore */
+    }
+    if (!summary || !Array.isArray(summary.groups) || summary.groups.length === 0) {
+      try {
+        const nativeSummary = require('./proxy').getLastNativeQuotaSummary?.() || null;
+        if (nativeSummary) summary = nativeSummary;
+      } catch {
+        /* proxy may not be loaded in unit tests */
+      }
     }
     return {
       success: true,
@@ -240,8 +264,8 @@ export function registerCustomModelHandlers(): void {
         lastQuota: a.lastQuota,
       })),
       activeAccountId: cfg.activeAccountId,
-      autoHotswap: cfg.autoHotswap !== false,
-      combineLimits: cfg.combineLimits !== false,
+      autoHotswap: cfg.autoHotswap === true,
+      combineLimits: cfg.combineLimits === true,
       quotaDisplayMode: cfg.quotaDisplayMode || 'normalized',
       showActiveInLimits: cfg.showActiveInLimits === true,
       nativeNotifications: hasNativeNotificationSettings(),
@@ -250,7 +274,7 @@ export function registerCustomModelHandlers(): void {
       soundTheme: cfg.soundTheme || 'ps5-notification.mp3',
       updateServerUrl: cfg.updateServerUrl || 'https://antigravity-plus-updates.unalty-api.workers.dev',
       autoCheckUpdates: cfg.autoCheckUpdates !== false,
-      uiThemeMode: cfg.uiThemeMode === 'antigravity-old' ? 'antigravity-flatnew' : cfg.uiThemeMode || 'antigravity',
+      uiThemeMode: cfg.uiThemeMode || 'antigravity',
       promptEngineMode: cfg.promptEngineMode || 'antigravity',
       customPromptText: cfg.customPromptText || '',
       appVersion: plusUpdater?.ANTIGRAVITY_PLUS_VERSION || '2.1.0',
@@ -294,7 +318,9 @@ export function registerCustomModelHandlers(): void {
       if (typeof options.autoCheckUpdates === 'boolean') cfg.autoCheckUpdates = options.autoCheckUpdates;
       if (options.promptEngineMode) cfg.promptEngineMode = options.promptEngineMode;
       if (typeof options.customPromptText === 'string') cfg.customPromptText = options.customPromptText;
-      if (options.uiThemeMode) cfg.uiThemeMode = options.uiThemeMode;
+      if (options.uiThemeMode) {
+        cfg.uiThemeMode = options.uiThemeMode;
+      }
       if (typeof options.geminiFallbackModel === 'string') {
         if (options.geminiFallbackModel && !manager.store.list().some((model:any) => model.name === options.geminiFallbackModel && require('./geminiFallback').isGeminiByok(model))) throw new Error('Select an enabled Google Gemini API-key model on the official Gemini endpoint.');
         cfg.geminiFallbackModel = options.geminiFallbackModel;
@@ -314,7 +340,15 @@ export function registerCustomModelHandlers(): void {
 
   handle('pool:remove-account', () => ({ success: false, error: 'Account Pool is unavailable in the GitHub edition' }));
 
-  handle('pool:refresh-quota', () => ({ success: false, error: 'Account Pool is unavailable in the GitHub edition' }));
+  handle('pool:refresh-quota', () => {
+    try {
+      const nativeSummary = require('./proxy').getLastNativeQuotaSummary?.() || null;
+      if (nativeSummary) return { success: true, summary: nativeSummary };
+    } catch {
+      /* proxy may not be loaded */
+    }
+    return { success: false, error: 'Account Pool is unavailable in the GitHub edition' };
+  });
 
   handle('pool:export-config', () => ({ success: false, error: 'Account Pool is unavailable in the GitHub edition' }));
 
@@ -404,6 +438,545 @@ export function registerCustomModelHandlers(): void {
       return { success: false, error: err?.message || String(err) };
     }
   });
+
+  // ─── Unified LanguageServer ConnectRPC & Project / Workspace IPC ──────────
+  const ALLOWED_LS_METHODS = new Set([
+    'GetAllCascadeTrajectories',
+    'GetWorkspaceInfos',
+    'GetWorkingDirectories',
+    'SetWorkingDirectories',
+    'AddTrackedWorkspace',
+    'RemoveTrackedWorkspace',
+    'ListProjects',
+    'ReadProjects',
+    'CreateProject',
+    'UpdateProject',
+    'DeleteProject',
+    'StartCascade',
+    'ForkConversation',
+    'DeleteCascadeTrajectory',
+    'UpdateConversationAnnotations',
+    'ConvertTrajectoryToMarkdown',
+    'SearchConversations',
+    'CreateWorktree',
+    'CheckoutWorktree',
+    'DeleteWorktree',
+    'GetWorktreeDiff',
+    'CloneGitHubRepo',
+    'ListTerminals',
+    'CreateTerminal',
+    'GetAllSkills',
+    'GetAllWorkflows',
+    'GetMcpServerStates',
+    'ToggleMcpServer',
+  ]);
+
+  const toFileUri = (fsPath: string): string => {
+    const normalized = path.resolve(fsPath).replace(/\\/g, '/');
+    const encoded = normalized
+      .split('/')
+      .map((seg, i) => (i === 0 && /^[a-zA-Z]:$/.test(seg) ? `${seg[0].toLowerCase()}%3A` : encodeURIComponent(seg)))
+      .join('/');
+    return encoded.startsWith('/') ? `file://${encoded}` : `file:///${encoded}`;
+  };
+
+  const syncTrackedWorkspaceAndDirs = async (targetDir: string, projectName?: string): Promise<string> => {
+    const uri = toFileUri(targetDir);
+    await callLanguageServerRpc('AddTrackedWorkspace', {
+      workspace: uri,
+      doNotWatchFiles: false,
+      isPassiveWorkspace: false,
+    }).catch(() => null);
+    try {
+      const normTarget = path.resolve(targetDir).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      const listRes = await callLanguageServerRpc('ListProjects', { backend: 'BACKEND_TYPE_LOCAL' }).catch(() => null);
+      const ids: string[] = Array.isArray(listRes?.data?.projectIds) ? listRes.data.projectIds.filter(Boolean) : [];
+      let matchedProj: any = null;
+      if (ids.length > 0) {
+        const readRes = await callLanguageServerRpc('ReadProjects', { ids }).catch(() => null);
+        const projects: any[] = Array.isArray(readRes?.data?.projects) ? readRes.data.projects : [];
+        matchedProj = projects.find((p) => {
+          const resources: any[] = Array.isArray(p?.projectResources?.resources) ? p.projectResources.resources : [];
+          return resources.some((r) => {
+            const raw = String(r?.folderUri || r?.gitFolder?.folderUri || '');
+            return raw && decodeFileUriToPath(raw).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() === normTarget;
+          });
+        }) || null;
+      }
+      if (matchedProj) {
+        if (matchedProj.archived === true) {
+          await callLanguageServerRpc('UpdateProject', { project: { ...matchedProj, archived: false } }).catch(() => null);
+        }
+      } else {
+        const { randomUUID } = require('crypto');
+        const resolvedName = (projectName || path.basename(targetDir) || 'Project').trim();
+        await callLanguageServerRpc('CreateProject', {
+          backend: 'BACKEND_TYPE_LOCAL',
+          project: {
+            id: randomUUID(),
+            name: resolvedName,
+            projectResources: { resources: [{ folderUri: uri }] },
+            permissionGrants: { v2Migrated: true },
+            settings: {},
+            isWorkspaceOnly: false,
+          },
+        }).catch(() => null);
+      }
+    } catch {
+      /* ignore */
+    }
+    try {
+      const dirsRes = await callLanguageServerRpc('GetWorkingDirectories', {}).catch(() => null);
+      const rawDirs = dirsRes?.success !== false && Array.isArray(dirsRes?.data?.directories) ? dirsRes.data.directories : [];
+      const existingUris: string[] = rawDirs
+        .map((d: any) => String(d?.absoluteUri || d?.uri || '').trim())
+        .filter(Boolean);
+      // Never call SetWorkingDirectories with only [uri] if GetWorkingDirectories returned empty or failed — it would overwrite existing workspaces.
+      if (existingUris.length > 0) {
+        const normTarget = path.resolve(targetDir).toLowerCase();
+        const alreadyTracked = existingUris.some((u) => {
+          try {
+            return path.resolve(decodeFileUriToPath(u)).toLowerCase() === normTarget;
+          } catch {
+            return u.toLowerCase() === uri.toLowerCase();
+          }
+        });
+        if (!alreadyTracked) {
+          await callLanguageServerRpc('SetWorkingDirectories', { directoryUris: [...existingUris, uri] }).catch(() => null);
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    return uri;
+  };
+
+  const resolveLsConnection = (): { baseUrl: string; csrfToken: string } => {
+    let lsMod: any = null;
+    try {
+      const entry = Object.keys(require.cache || {}).find((k) => k.replace(/\\/g, '/').endsWith('/dist/languageServer.js'));
+      if (entry) lsMod = (require.cache as any)[entry]?.exports;
+      if (!lsMod) {
+        const modPath = ['..', 'languageServer'].join('/');
+        lsMod = (typeof module !== 'undefined' && typeof module.require === 'function' ? module.require : require)(modPath);
+      }
+    } catch {
+      /* ignore when outside packaged vendor runtime */
+    }
+    let port = 0;
+    try {
+      port = Number(lsMod?.getLsPort?.() || 0);
+    } catch {
+      /* ignore */
+    }
+    if (!port) {
+      try {
+        port = Number(require('./proxy').getLanguageServerPort?.() || 0);
+      } catch {
+        /* ignore */
+      }
+    }
+    let baseUrl = '';
+    try {
+      baseUrl = String(lsMod?.getLsBaseUrl?.() || '');
+    } catch {
+      /* ignore */
+    }
+    if (!baseUrl && port > 0) baseUrl = `https://127.0.0.1:${port}`;
+    let csrfToken = '';
+    try {
+      csrfToken = String(lsMod?.getLsCsrfToken?.() || '');
+    } catch {
+      /* ignore */
+    }
+    return { baseUrl: baseUrl.replace(/\/+$/, ''), csrfToken };
+  };
+
+  const callLanguageServerRpc = (method: string, payload: Record<string, unknown> = {}): Promise<any> => {
+    if (typeof method !== 'string' || !/^[A-Za-z][A-Za-z0-9]{1,80}$/.test(method) || !ALLOWED_LS_METHODS.has(method)) {
+      return Promise.reject(new Error(`Disallowed LanguageServerService method: ${String(method)}`));
+    }
+    const { baseUrl, csrfToken } = resolveLsConnection();
+    if (!baseUrl) {
+      return Promise.reject(new Error('Language server is not ready yet.'));
+    }
+    const targetUrl = new URL(`${baseUrl}/exa.language_server_pb.LanguageServerService/${method}`);
+    if (!['127.0.0.1', 'localhost'].includes(targetUrl.hostname)) {
+      return Promise.reject(new Error('Refusing non-loopback LS RPC host.'));
+    }
+    const transport = targetUrl.protocol === 'https:' ? require('https') : require('http');
+    const body = JSON.stringify(payload && typeof payload === 'object' ? payload : {});
+    return new Promise((resolve, reject) => {
+      const req = transport.request(
+        {
+          hostname: targetUrl.hostname,
+          port: targetUrl.port || (targetUrl.protocol === 'https:' ? 443 : 80),
+          path: targetUrl.pathname,
+          method: 'POST',
+          ...(targetUrl.protocol === 'https:' ? { rejectUnauthorized: false } : {}),
+          headers: {
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            'Content-Length': Buffer.byteLength(body),
+            ...(csrfToken ? { 'x-codeium-csrf-token': csrfToken } : {}),
+          },
+        },
+        (res: any) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+          res.on('end', () => {
+            const raw = Buffer.concat(chunks).toString('utf8');
+            const status = Number(res.statusCode || 0);
+            let parsed: any = null;
+            try {
+              parsed = raw ? JSON.parse(raw) : {};
+            } catch {
+              parsed = { raw };
+            }
+            if (status >= 200 && status < 300) {
+              resolve({ success: true, data: parsed });
+            } else {
+              const err = new Error(parsed?.message || parsed?.error || `LS RPC ${method} returned HTTP ${status}`) as Error & { status?: number };
+              err.status = status;
+              reject(err);
+            }
+          });
+        },
+      );
+      req.setTimeout?.(15000, () => req.destroy(new Error(`LS RPC ${method} timed out`)));
+      req.on('error', reject);
+      req.write?.(body);
+      req.end();
+    });
+  };
+
+  const projectsMetaFile = path.join(insightsRoot, 'projects-meta.json');
+  const sanitizeMetaMap = (raw: any): { projects: Record<string, { icon?: string; color?: string; label?: string; defaultBranch?: string; pinned?: boolean; archived?: boolean; worktrees?: string[]; folders?: string[] }>; chats: Record<string, { title?: string; pinned?: boolean; archived?: boolean; projectUri?: string; worktreeUri?: string }> } => {
+    const out = { projects: {} as Record<string, any>, chats: {} as Record<string, any> };
+    if (raw?.projects && typeof raw.projects === 'object') {
+      for (const [k, v] of Object.entries(raw.projects).slice(0, 200)) {
+        if (typeof k !== 'string' || !k || k.length > 512 || !v || typeof v !== 'object') continue;
+        const p = v as any;
+        out.projects[k] = {
+          ...(typeof p.icon === 'string' ? { icon: p.icon.slice(0, 48) } : {}),
+          ...(typeof p.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(p.color) ? { color: p.color } : {}),
+          ...(typeof p.label === 'string' ? { label: p.label.slice(0, 120) } : {}),
+          ...(typeof p.section === 'string' ? { section: p.section.slice(0, 40) } : {}),
+          ...(typeof p.defaultBranch === 'string' ? { defaultBranch: p.defaultBranch.slice(0, 80) } : {}),
+          ...(typeof p.pinned === 'boolean' ? { pinned: p.pinned } : {}),
+          ...(typeof p.archived === 'boolean' ? { archived: p.archived } : {}),
+          ...(Array.isArray(p.worktrees) ? { worktrees: p.worktrees.filter((w: unknown) => typeof w === 'string' && w.length < 512).slice(0, 20) } : {}),
+          ...(Array.isArray(p.folders) ? { folders: p.folders.filter((f: unknown) => typeof f === 'string' && f.trim() && f.length < 512).slice(0, 20) } : {}),
+        };
+      }
+    }
+    if (raw?.chats && typeof raw.chats === 'object') {
+      for (const [k, v] of Object.entries(raw.chats).slice(0, 1000)) {
+        if (typeof k !== 'string' || !k || k.length > 200 || !v || typeof v !== 'object') continue;
+        const c = v as any;
+        out.chats[k] = {
+          ...(typeof c.title === 'string' ? { title: c.title.slice(0, 200) } : {}),
+          ...(typeof c.pinned === 'boolean' ? { pinned: c.pinned } : {}),
+          ...(typeof c.archived === 'boolean' ? { archived: c.archived } : {}),
+          ...(typeof c.projectUri === 'string' ? { projectUri: c.projectUri.slice(0, 512) } : {}),
+          ...(typeof c.worktreeUri === 'string' ? { worktreeUri: c.worktreeUri.slice(0, 512) } : {}),
+        };
+      }
+    }
+    return out;
+  };
+
+  handle('ls:rpc', async (method: string, payload?: Record<string, unknown>) => callLanguageServerRpc(method, payload));
+
+  handle('projects:list-meta', async () => {
+    const fs = require('fs/promises');
+    try {
+      const content = await fs.readFile(projectsMetaFile, 'utf8');
+      return { success: true, ...sanitizeMetaMap(JSON.parse(content)) };
+    } catch (err: any) {
+      if (err?.code === 'ENOENT') return { success: true, projects: {}, chats: {} };
+      throw err;
+    }
+  });
+
+  handle('projects:save-meta', async (meta: unknown) => {
+    const fs = require('fs/promises');
+    const sanitized = sanitizeMetaMap(meta);
+    await fs.mkdir(path.dirname(projectsMetaFile), { recursive: true });
+    await fs.writeFile(projectsMetaFile, JSON.stringify(sanitized, null, 2), { mode: 0o600 });
+    return { success: true, ...sanitized };
+  });
+
+  const decodeFileUriToPath = (raw: string): string => {
+    const trimmed = String(raw || '').trim().replace(/^["']|["']$/g, '');
+    if (!trimmed.startsWith('file://')) return trimmed;
+    try {
+      let decoded = decodeURIComponent(trimmed.replace(/^file:\/\//i, ''));
+      if (/^\/[a-zA-Z]:/.test(decoded)) decoded = decoded.slice(1);
+      return decoded;
+    } catch {
+      return trimmed;
+    }
+  };
+
+  handle('projects:reveal-in-explorer', async (projectPath: string) => {
+    const fs = require('fs');
+    const fsPromises = require('fs/promises');
+    const target = decodeFileUriToPath(typeof projectPath === 'string' ? projectPath : '');
+    if (!target || target.length > 1024) throw new Error('Invalid project path.');
+
+    const candidates: string[] = [];
+    const pushCandidate = (raw?: string) => {
+      const cleaned = decodeFileUriToPath(raw || '');
+      if (!cleaned) return;
+      candidates.push(cleaned);
+    };
+
+    if (/^(?:[a-zA-Z]:[/\\]|\\\\|\/)/.test(target)) {
+      pushCandidate(target);
+    }
+
+    const baseTarget = path.basename(target).toLowerCase();
+
+    // Check saved projects-meta.json (folders & full path keys matching target or custom label)
+    try {
+      const rawMeta = await fsPromises.readFile(projectsMetaFile, 'utf8');
+      const meta = JSON.parse(rawMeta);
+      const entries = meta?.projects && typeof meta.projects === 'object' ? Object.entries(meta.projects) : [];
+      for (const [k, v] of entries as Array<[string, any]>) {
+        const keyBase = path.basename(decodeFileUriToPath(k)).toLowerCase();
+        const labelLow = typeof v?.label === 'string' ? v.label.trim().toLowerCase() : '';
+        if (k.toLowerCase() === target.toLowerCase() || keyBase === baseTarget || (labelLow && labelLow === target.toLowerCase())) {
+          if (Array.isArray(v?.folders)) v.folders.forEach((f: unknown) => typeof f === 'string' && pushCandidate(f));
+          if (/^(?:[a-zA-Z]:[/\\]|\\\\|\/)/.test(decodeFileUriToPath(k))) pushCandidate(k);
+        }
+      }
+    } catch {
+      /* ignore missing meta */
+    }
+
+    // Query LanguageServer workspaces/trajectories when UI passed a basename or display label
+    const collectLsUris = (node: unknown, depth = 0, out: string[] = []): string[] => {
+      if (!node || typeof node !== 'object' || depth > 5) return out;
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          if (typeof item === 'string' && (item.startsWith('file://') || /^(?:[a-zA-Z]:[/\\]|\/)/.test(item))) out.push(item);
+          else collectLsUris(item, depth + 1, out);
+        }
+        return out;
+      }
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        if (typeof v === 'string' && (/uri|path|folder|dir/i.test(k) || v.startsWith('file://') || /^[a-zA-Z]:[/\\]/.test(v))) {
+          out.push(v);
+        } else if (v && typeof v === 'object') {
+          collectLsUris(v, depth + 1, out);
+        }
+      }
+      return out;
+    };
+
+    if (!candidates.some((c) => { try { return fs.existsSync(path.resolve(c)); } catch { return false; } })) {
+      const [wsInfos, workDirs, trajs] = await Promise.all([
+        callLanguageServerRpc('GetWorkspaceInfos', {}).catch(() => null),
+        callLanguageServerRpc('GetWorkingDirectories', {}).catch(() => null),
+        callLanguageServerRpc('GetAllCascadeTrajectories', {}).catch(() => null),
+      ]);
+      const uris = [
+        ...collectLsUris(wsInfos?.data),
+        ...collectLsUris(workDirs?.data),
+        ...collectLsUris(trajs?.data),
+      ];
+      for (const u of uris) {
+        const dec = decodeFileUriToPath(u);
+        if (path.basename(dec).toLowerCase() === baseTarget) pushCandidate(dec);
+      }
+      // Common workspace parent fallbacks
+      const home = app.getPath('home');
+      for (const root of [path.join(home, 'Projects'), path.join(home, 'Desktop'), path.join(home, 'Documents'), home]) {
+        pushCandidate(path.join(root, path.basename(target)));
+      }
+    }
+
+    let resolved = '';
+    for (const c of candidates) {
+      try {
+        const abs = path.resolve(c);
+        if (fs.existsSync(abs)) {
+          resolved = abs;
+          break;
+        }
+      } catch {
+        /* try next candidate */
+      }
+    }
+    if (!resolved) throw new Error('Folder does not exist.');
+
+    const stat = fs.statSync(resolved);
+    if (stat.isDirectory() && typeof (shell as any).openPath === 'function') {
+      const err = await (shell as any).openPath(resolved);
+      if (err) shell.showItemInFolder(resolved);
+    } else {
+      shell.showItemInFolder(resolved);
+    }
+    return { success: true, path: resolved };
+  });
+
+  handle('projects:pick-folder', async (defaultPath?: string) => {
+    const result = await require('electron').dialog.showOpenDialog({
+      title: 'Select Project Folder',
+      ...(typeof defaultPath === 'string' && defaultPath ? { defaultPath } : {}),
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (result.canceled || !result.filePaths?.length) return { success: true, canceled: true };
+    const selected = path.resolve(result.filePaths[0]);
+    return { success: true, canceled: false, path: selected, uri: toFileUri(selected), name: path.basename(selected) };
+  });
+
+  handle('projects:create-folder', async (input: { parentDir?: string; name?: string; initGit?: boolean; instructions?: string; instructionsFile?: string } = {}) => {
+    const fs = require('fs/promises');
+    const folderName = typeof input?.name === 'string' ? input.name.trim() : '';
+    if (!folderName || folderName.length > 120 || /[\\/:*?"<>|\x00-\x1f]/.test(folderName) || folderName === '.' || folderName === '..') {
+      throw new Error('Invalid project folder name.');
+    }
+    const parentDir = path.resolve(typeof input?.parentDir === 'string' && input.parentDir.trim() ? input.parentDir.trim() : path.join(app.getPath('home'), 'Projects'));
+    const targetDir = path.resolve(parentDir, folderName);
+    if (path.dirname(targetDir) !== parentDir) throw new Error('Folder path traversal rejected.');
+    await fs.mkdir(targetDir, { recursive: true });
+    let gitInitialized = false;
+    if (input?.initGit !== false) {
+      const { execFile } = require('child_process');
+      gitInitialized = await new Promise<boolean>((resolve) => {
+        execFile('git', ['init'], { cwd: targetDir, timeout: 10000 }, (err: unknown) => resolve(!err));
+      });
+    }
+    if (typeof input?.instructions === 'string' && input.instructions.trim()) {
+      const file = input.instructionsFile === 'CLAUDE.md' ? 'CLAUDE.md' : 'AGENTS.md';
+      await fs.writeFile(path.join(targetDir, file), input.instructions, 'utf8');
+    }
+    const uri = await syncTrackedWorkspaceAndDirs(targetDir, folderName);
+    return { success: true, path: targetDir, uri, name: folderName, gitInitialized };
+  });
+
+  handle('projects:clone', async (input: { repoUrl?: string; parentDir?: string; folderName?: string } = {}) => {
+    const fs = require('fs/promises');
+    let repoUrl = typeof input?.repoUrl === 'string' ? input.repoUrl.trim() : '';
+    if (!repoUrl || repoUrl.length > 500 || repoUrl.startsWith('-') || /[\x00-\x1f\s]/.test(repoUrl)) {
+      throw new Error('Invalid repository URL.');
+    }
+    if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repoUrl)) {
+      repoUrl = `https://github.com/${repoUrl}.git`;
+    } else if (!/^(https?:\/\/|ssh:\/\/|git@[A-Za-z0-9_.-]+:)/.test(repoUrl)) {
+      throw new Error('Use an https://, ssh://, git@ URL or owner/repo slug.');
+    }
+    const parentDir = path.resolve(typeof input?.parentDir === 'string' && input.parentDir.trim() ? input.parentDir.trim() : path.join(app.getPath('home'), 'Projects'));
+    await fs.mkdir(parentDir, { recursive: true });
+    const rawName = (typeof input?.folderName === 'string' && input.folderName.trim()) || repoUrl.split(/[/:]/).filter(Boolean).pop()?.replace(/\.git$/i, '') || 'cloned-repo';
+    const folderName = path.basename(rawName);
+    if (!folderName || /[\\/:*?"<>|\x00-\x1f]/.test(folderName) || folderName === '.' || folderName === '..') {
+      throw new Error('Invalid target folder name.');
+    }
+    const targetDir = path.resolve(parentDir, folderName);
+    if (path.dirname(targetDir) !== parentDir) throw new Error('Clone path traversal rejected.');
+    const { execFile } = require('child_process');
+    await new Promise<void>((resolve, reject) => {
+      execFile('git', ['clone', '--', repoUrl, targetDir], { cwd: parentDir, timeout: 120000 }, (err: any, _stdout: string, stderr: string) => {
+        if (err) reject(new Error((stderr || err.message || 'git clone failed').trim()));
+        else resolve();
+      });
+    });
+    const uri = await syncTrackedWorkspaceAndDirs(targetDir, folderName);
+    return { success: true, path: targetDir, uri, name: folderName };
+  });
+
+  const resolveInstructionsPath = (projectPath: string, file?: string): string => {
+    if (typeof projectPath !== 'string' || !projectPath.trim()) throw new Error('Project path is required.');
+    const allowedFile = file === 'CLAUDE.md' ? 'CLAUDE.md' : file === 'AGENTS.md' ? 'AGENTS.md' : '';
+    if (!allowedFile) throw new Error('Only AGENTS.md and CLAUDE.md are supported.');
+    return path.join(path.resolve(projectPath), allowedFile);
+  };
+
+  handle('projects:read-instructions', async (input: { projectPath?: string; file?: string } = {}) => {
+    const fs = require('fs/promises');
+    const targetFile = resolveInstructionsPath(input?.projectPath || '', input?.file || 'AGENTS.md');
+    try {
+      const content = await fs.readFile(targetFile, 'utf8');
+      return { success: true, exists: true, path: targetFile, content };
+    } catch (err: any) {
+      if (err?.code === 'ENOENT') return { success: true, exists: false, path: targetFile, content: '' };
+      throw err;
+    }
+  });
+
+  handle('projects:write-instructions', async (input: { projectPath?: string; file?: string; content?: string } = {}) => {
+    const fs = require('fs/promises');
+    const targetFile = resolveInstructionsPath(input?.projectPath || '', input?.file || 'AGENTS.md');
+    const content = typeof input?.content === 'string' ? input.content : '';
+    if (content.length > 500000) throw new Error('Instructions file exceeds 500 KB.');
+    await fs.writeFile(targetFile, content, 'utf8');
+    return { success: true, path: targetFile };
+  });
+
+  handle('projects:list-recent-files', async (input: { projectPath?: string; limit?: number } = {}) => {
+    const fs = require('fs/promises');
+    const rootRaw = typeof input?.projectPath === 'string' ? input.projectPath.trim() : '';
+    if (!rootRaw) return { success: true, files: [] };
+    const root = path.resolve(rootRaw);
+    const limit = Math.max(5, Math.min(50, Number(input?.limit) || 30));
+    const skipDirs = new Set(['.git', 'node_modules', 'dist', 'build', 'out', '.next', '.venv', '__pycache__', 'target', '.cache']);
+    const collected: Array<{ name: string; relPath: string; ext: string; mtimeMs: number }> = [];
+    const walk = async (dir: string, depth: number) => {
+      if (depth > 3 || collected.length > 250) return;
+      let entries: any[];
+      try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
+      for (const entry of entries) {
+        const name = String(entry.name || '');
+        if (!name) continue;
+        const full = path.join(dir, name);
+        if (entry.isDirectory()) {
+          if (!skipDirs.has(name) && !name.startsWith('.')) await walk(full, depth + 1);
+        } else if (entry.isFile()) {
+          try {
+            const st = await fs.stat(full);
+            const relPath = path.relative(root, full).replace(/\\/g, '/');
+            collected.push({ name, relPath, ext: path.extname(name).toLowerCase(), mtimeMs: st.mtimeMs || 0 });
+          } catch {}
+        }
+      }
+    };
+    await walk(root, 0);
+    collected.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return { success: true, files: collected.slice(0, limit) };
+  });
+
+  handle('workspace:open-external', async (input: { target?: string; path?: string } = {}) => {
+    const fs = require('fs/promises');
+    const target = typeof input?.target === 'string' ? input.target : 'explorer';
+    const rawPath = typeof input?.path === 'string' && input.path.trim() ? path.resolve(input.path.trim()) : app.getPath('home');
+    const info = await fs.stat(rawPath);
+    if (!info) throw new Error('Target path does not exist.');
+    if (target === 'explorer') {
+      const err = await (shell as any).openPath?.(rawPath);
+      if (err) shell.showItemInFolder?.(rawPath);
+      return { success: true };
+    }
+    const { spawn } = require('child_process');
+    const launch = (cmd: string, args: string[]) => {
+      const child = spawn(cmd, args, { cwd: info.isDirectory() ? rawPath : path.dirname(rawPath), detached: true, stdio: 'ignore' });
+      child.unref?.();
+    };
+    const cwd = info.isDirectory() ? rawPath : path.dirname(rawPath);
+    if (target === 'vscode') launch(process.platform === 'win32' ? 'code.cmd' : 'code', [cwd]);
+    else if (target === 'cursor') launch(process.platform === 'win32' ? 'cursor.cmd' : 'cursor', [cwd]);
+    else if (target === 'antigravity') launch(process.platform === 'win32' ? 'antigravity.cmd' : 'antigravity', [cwd]);
+    else if (target === 'terminal') {
+      if (process.platform === 'win32') launch('powershell.exe', ['-NoExit', '-Command', `Set-Location -LiteralPath '${cwd.replace(/'/g, "''")}'`]);
+      else if (process.platform === 'darwin') launch('open', ['-a', 'Terminal', cwd]);
+      else launch('x-terminal-emulator', []);
+    } else {
+      throw new Error(`Unsupported target: ${target}`);
+    }
+    return { success: true };
+  });
 }
 
 export function playNativeCompletionSound(soundName?: string): { success: boolean; filePath?: string; error?: string } {
@@ -423,14 +996,26 @@ export function playNativeCompletionSound(soundName?: string): { success: boolea
 
     const safeName = path.basename(soundTheme || 'minecraft-notification.mp3');
 
-    // Broadcast to all Electron renderer windows to play via Web Audio API / HTML5 Audio
+    // Broadcast to all Electron renderer windows / BaseWindow WebContentsViews to play via Web Audio API / HTML5 Audio
     try {
-      const { BrowserWindow } = require('electron');
-      const wins = BrowserWindow?.getAllWindows?.() || [];
-      for (const win of wins) {
-        if (!win.isDestroyed?.()) {
-          win.webContents?.send?.('agent:play-sound', safeName);
-        }
+      const { BrowserWindow, BaseWindow, webContents } = require('electron');
+      const sentTo = new Set<any>();
+      const dispatch = (wc: any) => {
+        if (!wc || sentTo.has(wc) || wc.isDestroyed?.() || wc.getType?.() === 'webview') return;
+        sentTo.add(wc);
+        wc.send?.('agent:play-sound', safeName);
+      };
+      for (const win of BrowserWindow?.getAllWindows?.() || []) {
+        if (!win?.isDestroyed?.()) dispatch(win.webContents);
+      }
+      for (const win of BaseWindow?.getAllWindows?.() || []) {
+        if (win?.isDestroyed?.()) continue;
+        dispatch(win.webContents);
+        for (const child of win.contentView?.children || []) dispatch(child?.webContents);
+      }
+      for (const wc of webContents?.getAllWebContents?.() || []) {
+        const url = typeof wc.getURL === 'function' ? String(wc.getURL() || '') : '';
+        if (!url || /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(url)) dispatch(wc);
       }
     } catch {
       /* ignore in tests/headless */

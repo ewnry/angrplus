@@ -389,6 +389,27 @@ describe('real upstream HTTP routing', () => {
     expect(primaryCalls).toBe(1);
   });
 
+  it('does not lock out a single model without fallbackModels via circuit breaker', async () => {
+    let calls = 0;
+    const upstream = await serve((_req, res) => {
+      calls++;
+      if (calls === 1) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ detail: 'Upstream overloaded right now' }));
+      } else {
+        success(res);
+      }
+    });
+    const single = model(upstream, { circuitBreaker: { failureThreshold: 1 } });
+    const url = await proxy([single]);
+    const first = await fetch(url);
+    expect(first.status).toBe(503);
+    expect(await first.text()).toContain('Upstream overloaded right now');
+    const second = await fetch(url);
+    expect(second.status).toBe(200);
+    expect(calls).toBe(2);
+  });
+
   it('handles idle timeout and socket error through a single retry owner', async () => {
     let attempts = 0;
     const upstream = await serve((_req, res) => {
@@ -825,6 +846,7 @@ describe('provider and configuration contracts', () => {
     expect(result.tools).toEqual(request.tools);
     expect(request.contents).toHaveLength(5);
     expect(() => trimContext(request, 10, 5)).toThrow(/latest turn/);
+    expect(trimContext(request, 10, 5, false).contents).toEqual([request.contents[4]]);
   });
 
   it('allows only one circuit probe after cooldown and honors numeric or HTTP-date Retry-After', () => {

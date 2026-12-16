@@ -2,6 +2,7 @@ import * as http from 'http';
 import * as https from 'https';
 import { createHash, randomUUID } from 'crypto';
 import { StringDecoder } from 'string_decoder';
+import log from '../safeLog';
 import type { CustomModel } from '../proxy';
 import { resolveApiFormat } from '../providers';
 import { acquireGoogleAccount, GoogleAccountError, GoogleAccountLease } from '../googleAccounts';
@@ -42,6 +43,27 @@ class UpstreamError extends Error {
   ) {
     super(message);
   }
+}
+function readErrorSnippet(res: http.IncomingMessage, limit = 2048): Promise<string> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    const finish = () => {
+      clearTimeout(timer);
+      res.destroy();
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      try {
+        const parsed = JSON.parse(raw);
+        const msg = parsed?.error?.message ?? parsed?.message ?? parsed?.error;
+        if (typeof msg === 'string' && msg) return resolve(msg.slice(0, 300));
+      } catch { /* not JSON */ }
+      resolve(raw.replace(/\s+/g, ' ').slice(0, 300));
+    };
+    const timer = setTimeout(finish, 3000);
+    res.on('data', (c: Buffer) => { chunks.push(c); size += c.length; if (size >= limit) finish(); });
+    res.on('end', finish);
+    res.on('error', finish);
+  });
 }
 function asUpstreamError(error: unknown): UpstreamError {
   if (error instanceof GoogleAccountError) return new UpstreamError(error.message, error.status, false);
@@ -158,8 +180,9 @@ export async function runCustomModelRequest(
         break;
       }
       // Include transport configuration so editing a broken endpoint does not retain its open circuit.
+      const useCircuitBreaker = chain.length > 1 || model.circuitBreaker?.enabled === true;
       const circuitKey = JSON.stringify([model.name, model.apiUrl, model.apiFormat || model.provider]);
-      if (!circuits.acquire(circuitKey, model.circuitBreaker)) {
+      if (useCircuitBreaker && !circuits.acquire(circuitKey, model.circuitBreaker)) {
         counts.circuitSkips += 1;
         continue;
       }
@@ -203,7 +226,7 @@ export async function runCustomModelRequest(
                 originalBody.generationConfig?.maxOutputTokens ||
                   (model.contextWindow ? Math.min(4000, Math.max(1, Math.floor(model.contextWindow / 4))) : 0),
               );
-            const body = trimContext(originalBody, model.contextWindow, outputBudget);
+            const body = trimContext(originalBody, model.contextWindow, outputBudget, false);
             const effectiveModel = outputBudget ? { ...model, maxOutputTokens: outputBudget } : model;
             payload = applyRequestOptions(
               registry.translateRequest(model.provider, body, externalName, format, stateKey) as Record<
@@ -278,9 +301,10 @@ export async function runCustomModelRequest(
           const status = upstream.statusCode || 502;
           if (status < 200 || status >= 300) {
             const retryAfter = parseRetryAfter(upstream.headers['retry-after']);
-            upstream.destroy();
+            const detail = await readErrorSnippet(upstream);
+            log.warn(`[Proxy] Custom model "${model.displayName || model.name}" upstream HTTP ${status}${detail ? ': ' + detail : ''}`);
             throw new UpstreamError(
-              `Upstream returned HTTP ${status}.`,
+              detail ? `Upstream returned HTTP ${status}: ${detail}` : `Upstream returned HTTP ${status}.`,
               status,
               status === 408 || status === 429 || status >= 500,
               retryAfter,
@@ -309,7 +333,14 @@ export async function runCustomModelRequest(
               } catch {
                 throw new UpstreamError('Upstream sent malformed SSE JSON.');
               }
-              if (chunk.error || chunk.type === 'error') throw new UpstreamError('Upstream reported a stream error.');
+              if (chunk.error || chunk.type === 'error') {
+                const streamErr = typeof chunk.error === 'string'
+                  ? chunk.error
+                  : (chunk.error?.message || chunk.message || '');
+                throw new UpstreamError(
+                  streamErr ? `Upstream reported a stream error: ${streamErr}` : 'Upstream reported a stream error.',
+                );
+              }
               if (cloudCode && chunk.response) chunk = chunk.response;
               const delta = chunk.choices?.[0]?.delta;
               if (
@@ -393,7 +424,14 @@ export async function runCustomModelRequest(
             } catch {
               throw new UpstreamError('Upstream returned invalid JSON.');
             }
-            if (parsed.error) throw new UpstreamError('Upstream returned an error response.');
+            if (parsed.error) {
+              const errMsg = typeof parsed.error === 'string'
+                ? parsed.error
+                : (parsed.error?.message || '');
+              throw new UpstreamError(
+                errMsg ? `Upstream returned an error response: ${errMsg}` : 'Upstream returned an error response.',
+              );
+            }
             if (cloudCode && parsed.response) parsed = parsed.response;
             if (
               (format === 'openai' && !parsed.choices?.[0]?.message) ||
@@ -459,7 +497,7 @@ export async function runCustomModelRequest(
           clearRequestState(stateKey);
         }
       }
-      if (modelFailed) circuits.fail(circuitKey, model.circuitBreaker);
+      if (modelFailed && useCircuitBreaker) circuits.fail(circuitKey, model.circuitBreaker);
       else circuits.cancel(circuitKey);
       if (!failure.mayFallback) break;
     }

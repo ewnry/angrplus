@@ -27,7 +27,8 @@ function createFixture() {
   const spawn = vi.fn((_binary: string, _args: string[], _options: unknown) => child);
   const shellEnvSync = vi.fn(() => ({}));
   const dependencies: Record<string, unknown> = {
-    child_process: { spawn },
+    child_process: { spawn, execFile: vi.fn() },
+    net: { createConnection: vi.fn() },
     electron: { app: { isPackaged: false, getVersion: () => '2.12.2' }, session: {} },
     'shell-env': { shellEnvSync },
     fs: { createWriteStream },

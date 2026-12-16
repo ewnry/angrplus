@@ -9,7 +9,9 @@ import * as https from 'https';
 import * as fs from 'fs';
 import * as path from 'path';
 import { app } from 'electron';
-import log from 'electron-log';
+import log from './safeLog';
+import { installLogCollector } from './logCollector';
+if (!process.env.VITEST) installLogCollector();
 
 // ─── Types ────────────────────────────────────────────────────────────────
 
@@ -111,6 +113,16 @@ export function getLanguageServerPort(): number | undefined {
   return languageServerPortResolver ? languageServerPortResolver() : undefined;
 }
 
+let upstreamCloudCodeEndpoint = 'https://daily-cloudcode-pa.googleapis.com';
+export function setUpstreamCloudCodeEndpoint(url: string): void {
+  if (typeof url === 'string' && /^https:\/\/[a-z0-9-]+\.googleapis\.com\/?$/i.test(url.trim())) {
+    upstreamCloudCodeEndpoint = url.trim().replace(/\/$/, '');
+  }
+}
+export function getUpstreamCloudCodeEndpoint(): string {
+  return upstreamCloudCodeEndpoint;
+}
+
 type AccountPoolProvider = Partial<typeof import('./accountPool')>;
 let customAccountProvider: AccountPoolProvider | null = null;
 /** Override pool operations in the proxy. Unspecified operations use the built-in pool. */
@@ -137,15 +149,224 @@ const cryptoStore = require('./cryptoStore');
 
 // ─── Model Helpers ────────────────────────────────────────────────────────
 
-function generateModelPlaceholderId(model: CustomModel): string {
-  const input = (model.displayName || model.name || 'custom-model').toLowerCase();
+const PLACEHOLDER_SLOTS = 200;
+const assignedPlaceholders = new Map<string, number>();
+let activeSelectedModelHint = '';
+
+export function setActiveSelectedModelHint(label: string): void {
+  activeSelectedModelHint = String(label || '').trim().toLowerCase();
+}
+
+export interface NativeQuotaSummaryCache {
+  updatedAt: number;
+  groups: any[];
+  combinedRemainingFraction: number;
+  totalCapacityPercent: number;
+}
+
+let lastNativeQuotaSummary: NativeQuotaSummaryCache | null = null;
+
+export function getLastNativeQuotaSummary(): NativeQuotaSummaryCache | null {
+  return lastNativeQuotaSummary;
+}
+
+function normalizeQuotaBucket(rawBucket: any, fallbackId = 'quota'): any {
+  const rawFrac =
+    typeof rawBucket?.remainingFraction === 'number'
+      ? rawBucket.remainingFraction
+      : rawBucket?.remaining?.case === 'remainingFraction' && typeof rawBucket.remaining.value === 'number'
+        ? rawBucket.remaining.value
+        : undefined;
+  const resetTime = normalizeResetTimeValue(rawBucket?.resetTime ?? rawBucket?.reset_time);
+  const resetMs = resetTime ? Date.parse(resetTime) : NaN;
+  const rawWindow = typeof rawBucket?.window === 'string' && rawBucket.window.trim() ? rawBucket.window.trim() : undefined;
+  const inferredWindow = rawWindow || (Number.isFinite(resetMs) && (resetMs - Date.now()) > 24 * 3600 * 1000 ? 'weekly' : '5h');
+  return {
+    ...rawBucket,
+    id: String(rawBucket?.bucketId || rawBucket?.id || rawBucket?.model || fallbackId),
+    displayName: String(rawBucket?.displayName || rawBucket?.description || rawBucket?.bucketId || rawBucket?.id || fallbackId),
+    window: inferredWindow,
+    ...(typeof rawFrac === 'number' && Number.isFinite(rawFrac) ? { remainingFraction: Math.max(0, Math.min(1, rawFrac)) } : {}),
+    ...(resetTime ? { resetTime } : {}),
+  };
+}
+
+function cacheNativeQuotaSummary(rawText: string): void {
+  try {
+    const parsed = JSON.parse(rawText);
+    const rawGroups = Array.isArray(parsed?.groups)
+      ? parsed.groups
+      : Array.isArray(parsed?.quotaSummary?.groups)
+        ? parsed.quotaSummary.groups
+        : null;
+    if (!rawGroups || rawGroups.length === 0) return;
+
+    const fractions: number[] = [];
+    const groups = rawGroups.map((g: any, gIdx: number) => ({
+      ...g,
+      buckets: Array.isArray(g?.buckets)
+        ? g.buckets.map((b: any, bIdx: number) => {
+            const norm = normalizeQuotaBucket(b, `${g?.displayName || gIdx}-${bIdx}`);
+            if (typeof norm.remainingFraction === 'number') fractions.push(norm.remainingFraction);
+            return norm;
+          })
+        : [],
+    }));
+    if (fractions.length === 0) return;
+    const minFraction = Math.min(...fractions);
+    lastNativeQuotaSummary = {
+      updatedAt: Date.now(),
+      groups,
+      combinedRemainingFraction: minFraction,
+      totalCapacityPercent: 100,
+    };
+  } catch {
+    /* ignore non-JSON quota responses */
+  }
+}
+
+function normalizeResetTimeValue(raw: unknown): string | undefined {
+  if (typeof raw === 'string' && raw) return raw;
+  if (raw && typeof raw === 'object' && typeof (raw as any).seconds !== 'undefined') {
+    const sec = Number((raw as any).seconds);
+    if (Number.isFinite(sec) && sec > 0) return new Date(sec * 1000).toISOString();
+  }
+  return undefined;
+}
+
+function cacheNativeQuotaFromAvailableModels(googleJson: Record<string, unknown>): void {
+  try {
+    const rawModels = googleJson.models || googleJson.availableModels || googleJson.available_models;
+    if (!rawModels || typeof rawModels !== 'object') return;
+    const entries: Array<[string, any]> = Array.isArray(rawModels)
+      ? rawModels.map((v: any, idx: number) => [String(v?.id || v?.name || idx), v])
+      : Object.entries(rawModels as Record<string, any>);
+
+    const geminiBuckets: any[] = [];
+    const claudeBuckets: any[] = [];
+    const fractions: number[] = [];
+
+    for (const [key, item] of entries) {
+      if (!item || typeof item !== 'object') continue;
+      const qi = item.quotaInfo || item.quota_info;
+      const rawFrac = qi?.remainingFraction ?? qi?.remaining_fraction;
+      if (typeof rawFrac !== 'number' || !Number.isFinite(rawFrac)) continue;
+      const frac = Math.max(0, Math.min(1, rawFrac));
+      const id = String(item.model || item.id || item.name || key);
+      const displayName = String(item.displayName || id);
+      const resetTime = normalizeResetTimeValue(qi?.resetTime ?? qi?.reset_time);
+      const resetMs = resetTime ? Date.parse(resetTime) : NaN;
+      const windowKind = Number.isFinite(resetMs) && (resetMs - Date.now()) > 24 * 3600 * 1000 ? 'weekly' : '5h';
+      fractions.push(frac);
+      const bucket = { id, displayName, remainingFraction: frac, resetTime, window: windowKind };
+      if (/claude|gpt|opus|sonnet|haiku|openai|\bo[134]\b/i.test(`${id} ${displayName}`)) {
+        claudeBuckets.push(bucket);
+      } else {
+        geminiBuckets.push(bucket);
+      }
+    }
+
+    if (fractions.length === 0) return;
+    const groups: any[] = [];
+    if (geminiBuckets.length > 0) groups.push({ displayName: 'Gemini', buckets: geminiBuckets });
+    if (claudeBuckets.length > 0) groups.push({ displayName: 'Claude / GPT', buckets: claudeBuckets });
+    lastNativeQuotaSummary = {
+      updatedAt: Date.now(),
+      groups,
+      combinedRemainingFraction: Math.min(...fractions),
+      totalCapacityPercent: 100,
+    };
+  } catch {
+    /* ignore malformed model quota payloads */
+  }
+}
+
+export function findMatchingCustomModel(
+  customModels: CustomModel[],
+  modelName?: string,
+  modelId?: string,
+): CustomModel | undefined {
+  if (!modelName && !modelId) return undefined;
+
+  const stripModelsPrefix = (val?: string) => (val && val.startsWith('models/') ? val.slice(7) : val);
+  const cleanName = stripModelsPrefix(modelName);
+  const cleanId = stripModelsPrefix(modelId);
+
+  const exactMatch = customModels.find(
+    (m) =>
+      m.name === modelName ||
+      m.name === cleanName ||
+      toSlug(m) === modelName ||
+      toSlug(m) === cleanName,
+  );
+  if (exactMatch) return exactMatch;
+
+  const placeholderMatches = customModels.filter((m) => {
+    const enumName = generateModelPlaceholderId(m);
+    return (
+      enumName === modelName ||
+      enumName === cleanName ||
+      enumName === modelId ||
+      enumName === cleanId
+    );
+  });
+
+  if (placeholderMatches.length === 0) return undefined;
+  if (placeholderMatches.length === 1 || !activeSelectedModelHint) {
+    return placeholderMatches[0];
+  }
+
+  const hinted = placeholderMatches.find((m) => {
+    const display = (m.displayName || '').trim().toLowerCase();
+    const name = (m.name || '').trim().toLowerCase();
+    const slug = toSlug(m).toLowerCase();
+    return (
+      display === activeSelectedModelHint ||
+      name === activeSelectedModelHint ||
+      slug === activeSelectedModelHint ||
+      (display && activeSelectedModelHint.includes(display))
+    );
+  });
+  return hinted || placeholderMatches[0];
+}
+
+function placeholderKey(model: CustomModel): string {
+  return (model.displayName || model.name || 'custom-model').toLowerCase();
+}
+
+function placeholderHash(input: string): number {
   let hash = 5381;
   for (let i = 0; i < input.length; i++) {
     hash = (hash << 5) + hash + input.charCodeAt(i);
     hash = hash & hash; // Force 32-bit integer
   }
-  const placeholderNum = 400 + (Math.abs(hash) % 200);
-  return `MODEL_PLACEHOLDER_M${placeholderNum}`;
+  return Math.abs(hash) % PLACEHOLDER_SLOTS;
+}
+
+/**
+ * Give every enabled model its own placeholder slot (linear probing on collisions) so two models
+ * never overwrite each other's label in the model picker. Only PLACEHOLDER_SLOTS unique slots exist;
+ * models beyond that fall back to their hash slot.
+ */
+function assignPlaceholderSlots(models: CustomModel[]): void {
+  assignedPlaceholders.clear();
+  const used = new Set<number>();
+  const keys = [...new Set(models.map(placeholderKey))].sort();
+  let shared = 0;
+  for (const key of keys) {
+    let slot = placeholderHash(key);
+    if (used.size >= PLACEHOLDER_SLOTS) { assignedPlaceholders.set(key, slot); shared++; continue; }
+    while (used.has(slot)) slot = (slot + 1) % PLACEHOLDER_SLOTS;
+    used.add(slot);
+    assignedPlaceholders.set(key, slot);
+  }
+  if (shared > 0) log.warn(`[Proxy] ${keys.length} enabled models but only ${PLACEHOLDER_SLOTS} picker slots: ${shared} models share a slot. Disable unused models.`);
+}
+
+function generateModelPlaceholderId(model: CustomModel): string {
+  const key = placeholderKey(model);
+  const slot = assignedPlaceholders.get(key) ?? placeholderHash(key);
+  return `MODEL_PLACEHOLDER_M${400 + slot}`;
 }
 
 function getCustomModelsPath(): string {
@@ -304,6 +525,7 @@ function loadCustomModels(): CustomModel[] {
       );
     }
 
+    assignPlaceholderSlots(validModels);
     return validModels;
   } catch (e) {
     log.error('[Proxy] Failed to parse custom_models.json', e);
@@ -376,26 +598,50 @@ export function notifyGenerationComplete(): void {
   }
 }
 
-
 export function isGoogleQuotaError(status: number, body: string): boolean {
   return status === 429 || (status === 403 && /RESOURCE_EXHAUSTED|quota.?exceed|rate.?limit/i.test(body));
+}
+
+/** Account-specific failures (verification required / project or entitlement not found) that another pooled account may avoid. */
+export function isGoogleAccountError(status: number, body: string): boolean {
+  if (status === 403) return /VALIDATION_REQUIRED|validation_url|verify your account/i.test(body);
+  if (status === 404) return /NOT_FOUND|project|entitle/i.test(body);
+  return false;
+}
+
+/** Point a Cloud Code request at the project belonging to the account whose token is being used. */
+function rewriteProject(body: Buffer, project?: string): Buffer {
+  if (!project || !body.length) return body;
+  try {
+    const parsed = JSON.parse(body.toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return body;
+    let changed = false;
+    if (typeof parsed.project === 'string' && parsed.project !== project) { parsed.project = project; changed = true; }
+    if (typeof parsed.cloudaicompanionProject === 'string' && parsed.cloudaicompanionProject !== project) { parsed.cloudaicompanionProject = project; changed = true; }
+    return changed ? Buffer.from(JSON.stringify(parsed), 'utf8') : body;
+  } catch {
+    return body;
+  }
 }
 
 // ─── Google Proxy ─────────────────────────────────────────────────────────
 
 async function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse, reqBody: Buffer): Promise<void> {
-  const isCloudCodeUrl = req.url!.includes('v1internal') || req.url!.includes('daily-cloudcode');
+  const isGeminiApiUrl = /^\/(?:upload\/)?v1(?:beta|alpha)?\/(?:models|files|cachedContents|batches|tunedModels)\b/i.test(req.url || '');
+  const isCloudCodeUrl = req.url!.includes('v1internal') || req.url!.includes('daily-cloudcode') || !isGeminiApiUrl;
   const targetUrl = isCloudCodeUrl
-    ? 'https://daily-cloudcode-pa.googleapis.com'
+    ? upstreamCloudCodeEndpoint
     : 'https://generativelanguage.googleapis.com';
   const parsedUrl = new URL(req.url!, targetUrl);
 
   const baseHeaders: Record<string, string | string[] | undefined> = {
     ...(req.headers as Record<string, string | string[] | undefined>),
   };
-  baseHeaders['host'] = isCloudCodeUrl ? 'daily-cloudcode-pa.googleapis.com' : 'generativelanguage.googleapis.com';
+  baseHeaders['host'] = parsedUrl.host;
   delete baseHeaders['connection'];
   delete baseHeaders['keep-alive'];
+  delete baseHeaders['proxy-connection'];
+  delete baseHeaders['upgrade'];
 
   const isGeneration = req.url!.includes('generateContent') || req.url!.includes('streamGenerateContent');
   const shouldBufferAndModify = isCloudCodeUrl && !isGeneration;
@@ -420,29 +666,52 @@ async function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse
   }
 
   // Multi-Account Pool & Hot-Swap handling
+  // Never override Authorization on account setup/onboarding calls (loadCodeAssist, onboardUser),
+  // otherwise signing in or switching accounts is hijacked by a stale/pooled token.
+  const isAccountSetupRequest = /:(?:loadCodeAssist|onboardUser)\b/i.test(req.url || '');
   const accountPool = getAccountPool();
   const poolCfg = accountPool ? accountPool.loadPoolConfig() : null;
   let poolAccount: import('./accountPool').PooledAccount | null = null;
-  if (isCloudCodeUrl && accountPool && poolCfg && poolCfg.accounts.length > 0) {
+  // Keep the native Antigravity session when there is only one pooled account.
+  // Replacing its token with a separately refreshed OAuth token adds no
+  // failover benefit and can make Google's first-party session look different.
+  // Multi-account pooling remains available when there is an actual standby.
+  if (isCloudCodeUrl && !isAccountSetupRequest && accountPool && poolCfg && poolCfg.autoHotswap && poolCfg.accounts.length > 1) {
     try {
       const selection = await accountPool.getEffectiveAccountForRequest(requestedModelName);
       poolAccount = selection.account;
       if (selection.didHotSwap) {
         log.info(`[Proxy] Account pool routed to ${poolAccount.email} for ${requestedModelName || 'default'} (swapped from ${selection.swappedFrom})`);
       }
-    } catch (e) {
-      log.warn('[Proxy] Failed to get effective pool account:', e);
+    } catch (e: any) {
+      const msg = e?.message || String(e);
+      if (!msg.includes('unavailable in the GitHub edition')) {
+        log.warn('[Proxy] Failed to get effective pool account:', e);
+      }
+      const fallbackAcc = poolCfg.accounts.find((a) => a.id === poolCfg.activeAccountId) || poolCfg.accounts[0] || null;
+      if (fallbackAcc && fallbackAcc.accessToken && !String(fallbackAcc.accessToken).startsWith('enc:')) {
+        poolAccount = fallbackAcc;
+      }
     }
   }
 
+  // Never mutate first-party Google Cloud Code (/v1internal) generation payloads:
+  // prepending Claude Code / custom instructions ahead of Antigravity's native
+  // <identity> systemInstruction causes daily-cloudcode-pa.googleapis.com to
+  // reject requests with HTTP 429 RESOURCE_EXHAUSTED even when quota is available.
+  // Prompt Engine still applies to custom/BYOK models and standard Gemini API calls.
   let effectiveReqBody = reqBody;
-  if (isGeneration && poolCfg && poolCfg.promptEngineMode && poolCfg.promptEngineMode !== 'antigravity') {
+  const isLightweightUtilityModel = !!(requestedModelName && /flash-lite|tab_jump|tab_flash/i.test(requestedModelName));
+  if (isGeneration && !isCloudCodeUrl && !isLightweightUtilityModel && poolCfg && poolCfg.promptEngineMode && poolCfg.promptEngineMode !== 'antigravity') {
     try {
       const parsedBody = JSON.parse(reqBody.toString('utf8'));
-      const targetPayload = ((parsedBody as any).request || parsedBody) as GeminiRequestBody;
-      applyPromptEngine(targetPayload, poolCfg.promptEngineMode, poolCfg.customPromptText);
-      effectiveReqBody = Buffer.from(JSON.stringify(parsedBody), 'utf8');
-      baseHeaders['content-length'] = String(effectiveReqBody.length);
+      if (parsedBody?.requestType !== 'COMPLETION') {
+        const targetPayload = ((parsedBody as any).request || parsedBody) as GeminiRequestBody;
+        applyPromptEngine(targetPayload, poolCfg.promptEngineMode, poolCfg.customPromptText);
+        effectiveReqBody = Buffer.from(JSON.stringify(parsedBody), 'utf8');
+        delete baseHeaders['transfer-encoding'];
+        baseHeaders['content-length'] = String(effectiveReqBody.length);
+      }
     } catch (err) {
       log.warn('[Proxy] Failed to apply prompt engine to Google generation request:', err);
     }
@@ -450,6 +719,10 @@ async function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse
 
   const MAX_HOTSWAP_ATTEMPTS = Math.max(3, poolCfg ? poolCfg.accounts.length : 1);
   let attempt = 0;
+  let networkRetryCount = 0;
+  let transientHttpRetryCount = 0;
+  const SOCKET_RETRY_DELAYS_MS = [250, 650, 1400];
+  const HTTP_5XX_RETRY_DELAYS_MS = [350, 900];
   const triedAccountIds = new Set<string>();
   const fallbackModel = isCloudCodeUrl && isGeneration && poolCfg?.geminiFallbackModel
     ? selectGeminiFallback(loadCustomModels(), poolCfg.geminiFallbackModel, requestedModelName) : undefined;
@@ -479,7 +752,7 @@ async function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse
     if (targetAcc) triedAccountIds.add(targetAcc.id);
 
     const headers: Record<string, string | string[] | undefined> = { ...baseHeaders };
-    if (targetAcc && targetAcc.accessToken) {
+    if (targetAcc && targetAcc.accessToken && !String(targetAcc.accessToken).startsWith('enc:')) {
       headers['authorization'] = `Bearer ${targetAcc.accessToken}`;
       delete headers['Authorization'];
     }
@@ -489,17 +762,68 @@ async function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse
       headers: headers as Record<string, string>,
     };
 
-    const streamTimeoutMs = isGeneration ? 120_000 : 60_000;
+    // Extended thinking models (Gemini 4 Neon High, Claude Opus) can pause >2m before/between chunks;
+    // keep generation timeout generous (10m) so the local proxy never prematurely kills live thoughts.
+    const streamTimeoutMs = isGeneration ? 600_000 : 90_000;
 
-    const proxyReq = require('./networkRoute').requestGoogle(parsedUrl, options, (proxyRes: http.IncomingMessage) => {
+    const requestGoogleFn = require('./networkRoute')?.requestGoogle || https.request;
+    let proxyReq: http.ClientRequest;
+    const onClientClose = () => { if (!res.writableEnded && proxyReq && !proxyReq.destroyed) proxyReq.destroy(); };
+    const cleanupClientClose = () => { res.removeListener('close', onClientClose); };
+
+    proxyReq = requestGoogleFn(parsedUrl, options, (proxyRes: http.IncomingMessage) => {
       const resetStreamTimeout = () => { if (!proxyReq.destroyed) proxyReq.setTimeout(streamTimeoutMs); };
       resetStreamTimeout();
+
+      // Transparent fast retry on transient Google upstream 5xx/529 ("Model unavailable" / overloaded)
+      // before any bytes have been flushed to language_server.
+      const statusCode = proxyRes.statusCode || 0;
+      const isTransientUpstream5xx =
+        isGeneration &&
+        !res.headersSent &&
+        transientHttpRetryCount < HTTP_5XX_RETRY_DELAYS_MS.length &&
+        (statusCode === 500 || statusCode === 502 || statusCode === 503 || statusCode === 504 || statusCode === 529);
+      if (isTransientUpstream5xx) {
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        proxyRes.on('data', (chunk: Buffer) => {
+          bytes += chunk.length;
+          if (bytes <= 256 * 1024) chunks.push(Buffer.from(chunk));
+        });
+        const forward5xx = () => {
+          cleanupClientClose();
+          if (res.headersSent || res.destroyed || res.writableEnded) return;
+          const body = Buffer.concat(chunks);
+          const outHeaders = { ...proxyRes.headers, 'content-length': String(body.length) };
+          res.writeHead(statusCode || 503, outHeaders);
+          res.end(body);
+        };
+        proxyRes.on('error', () => { proxyReq.setTimeout(0); forward5xx(); });
+        proxyRes.on('end', () => {
+          proxyReq.setTimeout(0);
+          cleanupClientClose();
+          if (res.destroyed || res.writableEnded) return;
+          let errBody = Buffer.concat(chunks).toString('utf8');
+          if (proxyRes.headers['content-encoding'] === 'gzip') {
+            try { errBody = require('zlib').gunzipSync(Buffer.concat(chunks)).toString('utf8'); } catch {}
+          }
+          const retryable500 = statusCode !== 500 || /UNAVAILABLE|INTERNAL|OVERLOADED|DEADLINE_EXCEEDED|TRY_AGAIN|temporarily|capacity/i.test(errBody);
+          if (!retryable500) {
+            forward5xx();
+            return;
+          }
+          const delayMs = HTTP_5XX_RETRY_DELAYS_MS[transientHttpRetryCount++];
+          log.warn(`[Proxy] Transient Google HTTP ${statusCode} for ${requestedModelName || req.url}; retrying in ${delayMs}ms (${transientHttpRetryCount}/${HTTP_5XX_RETRY_DELAYS_MS.length})`);
+          setTimeout(() => doRequest(targetAcc), delayMs);
+        });
+        return;
+      }
 
       // Keep the error response until we know whether a standby account is usable.
       const effectiveTargetAcc = targetAcc || (poolCfg ? (poolCfg.accounts.find((a) => a.id === poolCfg.activeAccountId) || poolCfg.accounts[0]) : null);
       const canRotate = !!(effectiveTargetAcc && accountPool && poolCfg?.autoHotswap && poolCfg.accounts.length > 1 && attempt < MAX_HOTSWAP_ATTEMPTS);
       if (isGeneration && (canRotate || fallbackModel) &&
-        (proxyRes.statusCode === 429 || proxyRes.statusCode === 403)) {
+        (proxyRes.statusCode === 429 || proxyRes.statusCode === 403 || proxyRes.statusCode === 404)) {
         const chunks: Buffer[] = [];
         let bytes = 0;
         proxyRes.on('data', (chunk: Buffer) => {
@@ -507,6 +831,7 @@ async function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse
           if (bytes <= 1024 * 1024) chunks.push(Buffer.from(chunk));
         });
         const forwardError = () => {
+          cleanupClientClose();
           if (res.headersSent || res.destroyed || res.writableEnded) return;
           const body = bytes <= 1024 * 1024 ? Buffer.concat(chunks) : Buffer.from('{"error":{"message":"Google API rejected the request"}}');
           const headers = { ...proxyRes.headers, 'content-length': String(body.length) };
@@ -522,7 +847,9 @@ async function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse
           if (proxyRes.headers['content-encoding'] === 'gzip') {
             try { errorText = require('zlib').gunzipSync(Buffer.concat(chunks)).toString('utf8'); } catch {}
           }
-          if (!isGoogleQuotaError(proxyRes.statusCode || 0, errorText)) { forwardError(); return; }
+          const accountError = isGoogleAccountError(proxyRes.statusCode || 0, errorText);
+          if (!isGoogleQuotaError(proxyRes.statusCode || 0, errorText) && !accountError) { forwardError(); return; }
+          if (accountError) log.warn(`[Proxy] Account ${effectiveTargetAcc?.email || '?'} rejected (HTTP ${proxyRes.statusCode}, verification/project): ${errorText.replace(/\s+/g, ' ').slice(0, 300)}`);
           const retryAfter = String(proxyRes.headers['retry-after'] || '');
           const retryAfterMs = /^\d+(?:\.\d+)?$/.test(retryAfter) ? Number(retryAfter) * 1000 :
             Math.max(0, Date.parse(retryAfter) - Date.now()) || undefined;
@@ -563,6 +890,14 @@ async function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse
             `[Proxy] Response for ${req.url} (status: ${proxyRes.statusCode}, encoding: ${encoding}, length: ${text.length})`,
           );
 
+          if (
+            req.url!.includes('/v1internal:retrieveUserQuotaSummary') &&
+            (proxyRes.statusCode || 0) >= 200 &&
+            (proxyRes.statusCode || 0) < 300
+          ) {
+            cacheNativeQuotaSummary(text);
+          }
+
           const proxyHost = req.headers.host || 'localhost';
           text = text.replace(/https:(\/\/)daily-cloudcode-pa\.googleapis\.com/g, `http:$1${proxyHost}`);
           text = text.replace(/https:(\/\/)cloudcode-pa\.googleapis\.com/g, `http:$1${proxyHost}`);
@@ -570,6 +905,7 @@ async function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse
 
           const modifiedHeaders: Record<string, string | string[] | undefined> = { ...proxyRes.headers };
           delete modifiedHeaders['content-encoding'];
+          delete modifiedHeaders['transfer-encoding'];
 
           const modifiedBuffer = Buffer.from(text, 'utf-8');
           modifiedHeaders['content-length'] = String(modifiedBuffer.length);
@@ -584,6 +920,9 @@ async function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse
           let hasText = false;
           let hasFunctionCall = false;
           let wasAborted = false;
+          const isHttpError = !!(proxyRes.statusCode && proxyRes.statusCode >= 400);
+          const errorChunks: Buffer[] = [];
+          let errorBytes = 0;
 
           req.on('aborted', () => {
             wasAborted = true;
@@ -594,6 +933,10 @@ async function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse
 
           proxyRes.on('data', (chunk: Buffer) => {
             resetStreamTimeout();
+            if (isHttpError && errorBytes < 2048) {
+              errorChunks.push(Buffer.from(chunk));
+              errorBytes += chunk.length;
+            }
             try {
               const str = chunk.toString('utf-8');
               if (
@@ -614,10 +957,19 @@ async function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse
 
           proxyRes.on('end', () => {
             proxyReq.setTimeout(0);
+            cleanupClientClose();
+            if (isHttpError) {
+              let rawErr = Buffer.concat(errorChunks).toString('utf-8');
+              if (proxyRes.headers['content-encoding'] === 'gzip') {
+                try { rawErr = require('zlib').gunzipSync(Buffer.concat(errorChunks)).toString('utf-8'); } catch {}
+              }
+              const snippet = rawErr.replace(/\s+/g, ' ').slice(0, 400);
+              log.warn(`[Proxy] Google generation HTTP ${proxyRes.statusCode} for ${requestedModelName || req.url}: ${snippet}`);
+            }
             recordGenerationEnd({
               hasText,
               hasFunctionCall,
-              wasAborted: wasAborted || (proxyRes.statusCode ? proxyRes.statusCode >= 400 : false),
+              wasAborted: wasAborted || isHttpError,
             });
           });
 
@@ -632,15 +984,32 @@ async function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse
 
     proxyReq.setTimeout(streamTimeoutMs, () => {
       if (proxyReq.destroyed) return;
+      cleanupClientClose();
       log.error(`[Proxy] Google proxy request timed out after ${streamTimeoutMs / 1000}s`);
       proxyReq.destroy();
       if (!res.headersSent) { res.writeHead(504, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: { message: 'Google API request timed out' } })); }
       else if (!res.writableEnded) res.destroy();
     });
-    res.once('close', () => { if (!res.writableEnded) proxyReq.destroy(); });
+    res.once('close', onClientClose);
 
     proxyReq.on('error', (err) => {
       proxyReq.setTimeout(0);
+      cleanupClientClose();
+      const isTransientSocketError = /ECONNRESET|socket hang up|ETIMEDOUT|TLS connection|EPIPE|EAI_AGAIN|ENOTFOUND|ECONNABORTED|UND_ERR_SOCKET|ERR_SSL/i.test(
+        err.message || '',
+      );
+      if (
+        isTransientSocketError &&
+        networkRetryCount < SOCKET_RETRY_DELAYS_MS.length &&
+        !res.headersSent &&
+        !res.destroyed &&
+        !res.writableEnded
+      ) {
+        const delayMs = SOCKET_RETRY_DELAYS_MS[networkRetryCount++];
+        log.warn(`[Proxy] Transient Google socket error (${err.message}); retrying in ${delayMs}ms (${networkRetryCount}/${SOCKET_RETRY_DELAYS_MS.length})`);
+        setTimeout(() => doRequest(targetAcc), delayMs);
+        return;
+      }
       log.error('[Proxy] Google Forwarding Error:', err);
       if (!res.headersSent) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -648,8 +1017,11 @@ async function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse
       }
     });
 
-    if (effectiveReqBody && effectiveReqBody.length > 0) {
-      proxyReq.write(effectiveReqBody);
+    // The pooled token belongs to another account: send that account's own project, not the language server's.
+    const outBody = isCloudCodeUrl && targetAcc ? rewriteProject(effectiveReqBody, targetAcc.project) : effectiveReqBody;
+    if (outBody && outBody.length > 0) {
+      if (outBody !== effectiveReqBody) proxyReq.setHeader('content-length', String(outBody.length));
+      proxyReq.write(outBody);
     }
     proxyReq.end();
   }
@@ -1096,7 +1468,10 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
     if (req.url!.includes('/v1internal:retrieveUserQuotaSummary')) {
       const accountPool = getAccountPool();
       const config = accountPool ? accountPool.loadPoolConfig() : null;
-      if (accountPool && config && config.accounts.length > 0 && config.combineLimits) {
+      // A one-account pool has nothing to combine. Let the official Antigravity
+      // session fetch its own quota instead of replacing it with a separately
+      // refreshed pooled OAuth token (which may not match the native session).
+      if (accountPool && config && config.accounts.length > 1 && config.combineLimits) {
         log.info(`[Proxy] Intercepting retrieveUserQuotaSummary to return combined pool quota (${config.accounts.length} accounts)`);
         accountPool.fetchCombinedPoolQuota(req.headers)
           .then(({ aggregatedResponse }: any) => {
@@ -1108,7 +1483,10 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
             res.end(respBuf);
           })
           .catch((err: any) => {
-            log.error('[Proxy] Failed to aggregate pool quota, falling back to Google:', err);
+            const msg = err?.message || String(err);
+            if (!msg.includes('unavailable in the GitHub edition')) {
+              log.error('[Proxy] Failed to aggregate pool quota, falling back to Google:', err);
+            }
             void proxyToGoogle(req, res, fullBody);
           });
         return;
@@ -1119,12 +1497,12 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
     if (req.url!.includes('/v1internal:fetchAvailableModels')) {
       log.info('[Proxy] Intercepting fetchAvailableModels request');
 
-      const targetUrl = 'https://daily-cloudcode-pa.googleapis.com';
+      const targetUrl = upstreamCloudCodeEndpoint;
       const parsedUrl = new URL(req.url!, targetUrl);
       const fwdHeaders: Record<string, string | string[] | undefined> = {
         ...(req.headers as Record<string, string | string[] | undefined>),
       };
-      fwdHeaders['host'] = 'daily-cloudcode-pa.googleapis.com';
+      fwdHeaders['host'] = parsedUrl.host;
       delete fwdHeaders['connection'];
       delete fwdHeaders['keep-alive'];
       delete fwdHeaders['accept-encoding'];
@@ -1134,207 +1512,14 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
         headers: fwdHeaders as Record<string, string>,
       };
 
-      const googleReq = require('./networkRoute').requestGoogle(parsedUrl, fwdOptions, (googleRes: http.IncomingMessage) => {
-        // P0-5: Timeout for fetchAvailableModels forward request (30s)
-        googleReq.setTimeout(30_000, () => {
-          log.error('[Proxy] fetchAvailableModels forward request timed out');
-          googleReq.destroy();
-          if (!res.headersSent) {
-            const customModels = loadCustomModels();
-            const mappedCustom: Record<string, unknown> = {};
-            customModels.forEach((m) => {
-              const slug = toSlug(m);
-              mappedCustom[slug] = {
-                displayName: m.displayName,
-                maxTokens: detectModelCapabilities(m).maxTokens,
-                maxOutputTokens: detectModelCapabilities(m).maxOutputTokens,
-                model: generateModelPlaceholderId(m),
-                apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
-                modelProvider: 'MODEL_PROVIDER_GOOGLE',
-              };
-            });
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ models: mappedCustom }));
-          }
-        });
-
-        let googleBody = '';
-        googleRes.on('data', (chunk) => (googleBody += chunk));
-        googleRes.on('end', () => {
-          try {
-            log.info(
-              `[Proxy] fetchAvailableModels response status: ${googleRes.statusCode}, body length: ${googleBody.length}`,
-            );
-
-            const googleJson = JSON.parse(googleBody) as Record<string, unknown>;
-            const customModels = loadCustomModels();
-
-            log.info(`[Proxy] Loaded custom models count: ${customModels.length}`);
-
-            const mergeModels = (target: unknown): unknown => {
-              if (Array.isArray(target)) {
-                const mapped = customModels.map((m) => {
-                  const cap = detectModelCapabilities(m, true);
-                  return {
-                    name: 'models/' + generateModelPlaceholderId(m),
-                    version: '1.0',
-                    displayName: m.displayName,
-                    description: m.description,
-                    inputTokenLimit: cap.maxTokens,
-                    outputTokenLimit: cap.maxOutputTokens,
-                    supportedGenerationMethods: ['generateContent', 'countTokens'],
-                    temperature: cap.isThinking ? undefined : 0.7,
-                    topP: cap.isThinking ? undefined : 0.9,
-                    topK: cap.isThinking ? undefined : 40,
-                  };
-                });
-                return [...mapped, ...target];
-              } else if (target && typeof target === 'object') {
-                const result = { ...(target as Record<string, unknown>) };
-                customModels.forEach((m) => {
-                  const slug = toSlug(m);
-                  const cap = detectModelCapabilities(m, true);
-                  const entry: Record<string, unknown> = {
-                    displayName: m.displayName,
-                    supportsImages: cap.supportsImages,
-                    supportsThinking: cap.isThinking,
-                    recommended: true,
-                    maxTokens: cap.maxTokens,
-                    maxOutputTokens: cap.maxOutputTokens,
-                    tokenizerType: 'LLAMA_WITH_SPECIAL',
-                    model: generateModelPlaceholderId(m),
-                    apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
-                    modelProvider: 'MODEL_PROVIDER_GOOGLE',
-                  };
-                  if (cap.supportsImages) {
-                    entry.supportsVideo = false;
-                    entry.supportedMimeTypes = {
-                      'image/png': true,
-                      'image/jpeg': true,
-                      'image/webp': true,
-                      'image/gif': true,
-                      'image/heic': true,
-                      'image/heif': true,
-                      'text/plain': true,
-                      'text/markdown': true,
-                      'text/html': true,
-                      'text/css': true,
-                      'text/xml': true,
-                      'text/csv': true,
-                      'application/json': true,
-                      'application/pdf': true,
-                      'application/x-javascript': true,
-                      'application/x-typescript': true,
-                      'application/x-python-code': true,
-                      'application/x-ipynb+json': true,
-                    };
-                  } else {
-                    entry.supportsVideo = false;
-                    entry.supportedMimeTypes = {
-                      'text/plain': true,
-                      'text/markdown': true,
-                      'text/html': true,
-                      'text/css': true,
-                      'text/xml': true,
-                      'text/csv': true,
-                      'application/json': true,
-                      'application/pdf': true,
-                      'application/x-javascript': true,
-                      'application/x-typescript': true,
-                      'application/x-python-code': true,
-                      'application/x-ipynb+json': true,
-                    };
-                  }
-                  (result as Record<string, unknown>)[slug] = entry;
-                  m._slug = slug;
-                  log.info(
-                    `[Proxy] Custom model "${m.displayName}" => slug: ${slug} => model: ${generateModelPlaceholderId(m)} => thinking: ${cap.isThinking} => images: ${cap.supportsImages}`,
-                  );
-                });
-                return result;
-              }
-              return target;
-            };
-
-            let merged = false;
-            if (googleJson.models) {
-              googleJson.models = mergeModels(googleJson.models);
-              merged = true;
-            }
-            if (googleJson.availableModels) {
-              googleJson.availableModels = mergeModels(googleJson.availableModels);
-              merged = true;
-            }
-            if (googleJson.available_models) {
-              googleJson.available_models = mergeModels(googleJson.available_models);
-              merged = true;
-            }
-
-            if (!merged) {
-              const modelsMap: Record<string, unknown> = {};
-              customModels.forEach((m) => {
-                const slug = toSlug(m);
-                modelsMap[slug] = {
-                  displayName: m.displayName,
-                  recommended: true,
-                  maxTokens: detectModelCapabilities(m).maxTokens,
-                  maxOutputTokens: detectModelCapabilities(m).maxOutputTokens,
-                  tokenizerType: 'LLAMA_WITH_SPECIAL',
-                  model: generateModelPlaceholderId(m),
-                  apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
-                  modelProvider: 'MODEL_PROVIDER_GOOGLE',
-                };
-                m._slug = slug;
-              });
-              googleJson.models = modelsMap;
-            }
-
-            // Inject custom model slugs into agentModelSorts
-            const customSlugs = customModels.map((m) => m._slug).filter(Boolean) as string[];
-            if (customSlugs.length > 0) {
-              if (googleJson.agentModelSorts && Array.isArray(googleJson.agentModelSorts)) {
-                (googleJson.agentModelSorts as { groups?: { modelIds?: string[] }[] }[]).forEach((sort) => {
-                  if (sort.groups && Array.isArray(sort.groups)) {
-                    sort.groups.forEach((group) => {
-                      if (group.modelIds && Array.isArray(group.modelIds)) {
-                        customSlugs.forEach((slug) => {
-                          if (!group.modelIds!.includes(slug)) {
-                            group.modelIds!.push(slug);
-                          }
-                        });
-                      }
-                    });
-                  }
-                });
-              }
-            }
-
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify(googleJson));
-          } catch (err) {
-            log.error('[Proxy] Parsing fetchAvailableModels failed, returning custom models:', err);
-            const customModels = loadCustomModels();
-            const mappedCustom: Record<string, unknown> = {};
-            customModels.forEach((m) => {
-              const slug = toSlug(m);
-              mappedCustom[slug] = {
-                displayName: m.displayName,
-                maxTokens: detectModelCapabilities(m).maxTokens,
-                maxOutputTokens: detectModelCapabilities(m).maxOutputTokens,
-                model: generateModelPlaceholderId(m),
-                apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
-                modelProvider: 'MODEL_PROVIDER_GOOGLE',
-              };
-            });
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ models: mappedCustom }));
-          }
-        });
-      });
-
-      googleReq.on('error', (err) => {
-        log.error('[Proxy] Forwarding fetchAvailableModels failed:', err);
+      const respondWithFallbackOrError = (statusCode: number, errorMessage: string) => {
+        if (res.headersSent || res.destroyed || res.writableEnded) return;
         const customModels = loadCustomModels();
+        if (customModels.length === 0) {
+          res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { code: statusCode, message: errorMessage } }));
+          return;
+        }
         const mappedCustom: Record<string, unknown> = {};
         customModels.forEach((m) => {
           const slug = toSlug(m);
@@ -1349,12 +1534,221 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
         });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ models: mappedCustom }));
-      });
+      };
 
-      if (fullBody && fullBody.length > 0) {
-        googleReq.write(fullBody);
-      }
-      googleReq.end();
+      let fetchRetryCount = 0;
+      const runFetchModels = () => {
+        if (res.headersSent || res.destroyed || res.writableEnded) return;
+        const googleReq = require('./networkRoute').requestGoogle(parsedUrl, fwdOptions, (googleRes: http.IncomingMessage) => {
+          const chunks: Buffer[] = [];
+          googleRes.on('data', (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+          googleRes.on('error', (err) => {
+            googleReq.setTimeout(0);
+            log.error('[Proxy] fetchAvailableModels response stream error:', err);
+            respondWithFallbackOrError(502, 'Google fetchAvailableModels stream failed');
+          });
+          googleRes.on('end', () => {
+            googleReq.setTimeout(0);
+            if (res.headersSent || res.destroyed || res.writableEnded) return;
+            const googleBody = Buffer.concat(chunks).toString('utf8');
+            const status = googleRes.statusCode || 502;
+            log.info(`[Proxy] fetchAvailableModels response status: ${status}, body length: ${googleBody.length}`);
+            if (status >= 400) {
+              const customModels = loadCustomModels();
+              // Preserve auth/quota/error codes so language_server can refresh OAuth tokens or retry.
+              if (status === 401 || status === 403 || customModels.length === 0) {
+                const passthroughHeaders: Record<string, string | string[] | undefined> = { ...googleRes.headers };
+                delete passthroughHeaders['content-encoding'];
+                delete passthroughHeaders['transfer-encoding'];
+                const buf = Buffer.from(googleBody, 'utf8');
+                passthroughHeaders['content-length'] = String(buf.length);
+                res.writeHead(status, passthroughHeaders as Record<string, string>);
+                res.end(buf);
+                return;
+              }
+              respondWithFallbackOrError(status, `Upstream HTTP ${status}`);
+              return;
+            }
+            try {
+              const googleJson = JSON.parse(googleBody) as Record<string, unknown>;
+              cacheNativeQuotaFromAvailableModels(googleJson);
+              const customModels = loadCustomModels();
+
+              log.info(`[Proxy] Loaded custom models count: ${customModels.length}`);
+
+              const mergeModels = (target: unknown): unknown => {
+                if (Array.isArray(target)) {
+                  const mapped = customModels.map((m) => {
+                    const cap = detectModelCapabilities(m, true);
+                    return {
+                      name: 'models/' + generateModelPlaceholderId(m),
+                      version: '1.0',
+                      displayName: m.displayName,
+                      description: m.description,
+                      inputTokenLimit: cap.maxTokens,
+                      outputTokenLimit: cap.maxOutputTokens,
+                      supportedGenerationMethods: ['generateContent', 'countTokens'],
+                      temperature: cap.isThinking ? undefined : 0.7,
+                      topP: cap.isThinking ? undefined : 0.9,
+                      topK: cap.isThinking ? undefined : 40,
+                    };
+                  });
+                  return [...mapped, ...target];
+                } else if (target && typeof target === 'object') {
+                  const result = { ...(target as Record<string, unknown>) };
+                  customModels.forEach((m) => {
+                    const slug = toSlug(m);
+                    const cap = detectModelCapabilities(m, true);
+                    const entry: Record<string, unknown> = {
+                      displayName: m.displayName,
+                      supportsImages: cap.supportsImages,
+                      supportsThinking: cap.isThinking,
+                      recommended: true,
+                      maxTokens: cap.maxTokens,
+                      maxOutputTokens: cap.maxOutputTokens,
+                      tokenizerType: 'LLAMA_WITH_SPECIAL',
+                      model: generateModelPlaceholderId(m),
+                      apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+                      modelProvider: 'MODEL_PROVIDER_GOOGLE',
+                    };
+                    if (cap.supportsImages) {
+                      entry.supportsVideo = false;
+                      entry.supportedMimeTypes = {
+                        'image/png': true,
+                        'image/jpeg': true,
+                        'image/webp': true,
+                        'image/gif': true,
+                        'image/heic': true,
+                        'image/heif': true,
+                        'text/plain': true,
+                        'text/markdown': true,
+                        'text/html': true,
+                        'text/css': true,
+                        'text/xml': true,
+                        'text/csv': true,
+                        'application/json': true,
+                        'application/pdf': true,
+                        'application/x-javascript': true,
+                        'application/x-typescript': true,
+                        'application/x-python-code': true,
+                        'application/x-ipynb+json': true,
+                      };
+                    } else {
+                      entry.supportsVideo = false;
+                      entry.supportedMimeTypes = {
+                        'text/plain': true,
+                        'text/markdown': true,
+                        'text/html': true,
+                        'text/css': true,
+                        'text/xml': true,
+                        'text/csv': true,
+                        'application/json': true,
+                        'application/pdf': true,
+                        'application/x-javascript': true,
+                        'application/x-typescript': true,
+                        'application/x-python-code': true,
+                        'application/x-ipynb+json': true,
+                      };
+                    }
+                    (result as Record<string, unknown>)[slug] = entry;
+                    m._slug = slug;
+                    log.info(
+                      `[Proxy] Custom model "${m.displayName}" => slug: ${slug} => model: ${generateModelPlaceholderId(m)} => thinking: ${cap.isThinking} => images: ${cap.supportsImages}`,
+                    );
+                  });
+                  return result;
+                }
+                return target;
+              };
+
+              let merged = false;
+              if (googleJson.models) {
+                googleJson.models = mergeModels(googleJson.models);
+                merged = true;
+              }
+              if (googleJson.availableModels) {
+                googleJson.availableModels = mergeModels(googleJson.availableModels);
+                merged = true;
+              }
+              if (googleJson.available_models) {
+                googleJson.available_models = mergeModels(googleJson.available_models);
+                merged = true;
+              }
+
+              if (!merged) {
+                const modelsMap: Record<string, unknown> = {};
+                customModels.forEach((m) => {
+                  const slug = toSlug(m);
+                  modelsMap[slug] = {
+                    displayName: m.displayName,
+                    recommended: true,
+                    maxTokens: detectModelCapabilities(m).maxTokens,
+                    maxOutputTokens: detectModelCapabilities(m).maxOutputTokens,
+                    tokenizerType: 'LLAMA_WITH_SPECIAL',
+                    model: generateModelPlaceholderId(m),
+                    apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+                    modelProvider: 'MODEL_PROVIDER_GOOGLE',
+                  };
+                  m._slug = slug;
+                });
+                googleJson.models = modelsMap;
+              }
+
+              // Inject custom model slugs into agentModelSorts
+              const customSlugs = customModels.map((m) => m._slug).filter(Boolean) as string[];
+              if (customSlugs.length > 0) {
+                if (googleJson.agentModelSorts && Array.isArray(googleJson.agentModelSorts)) {
+                  (googleJson.agentModelSorts as { groups?: { modelIds?: string[] }[] }[]).forEach((sort) => {
+                    if (sort.groups && Array.isArray(sort.groups)) {
+                      sort.groups.forEach((group) => {
+                        if (group.modelIds && Array.isArray(group.modelIds)) {
+                          customSlugs.forEach((slug) => {
+                            if (!group.modelIds!.includes(slug)) {
+                              group.modelIds!.push(slug);
+                            }
+                          });
+                        }
+                      });
+                    }
+                  });
+                }
+              }
+
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify(googleJson));
+            } catch (err) {
+              log.error('[Proxy] Parsing fetchAvailableModels failed:', err);
+              respondWithFallbackOrError(502, 'Invalid fetchAvailableModels JSON from Google');
+            }
+          });
+        });
+
+        googleReq.setTimeout(30_000, () => {
+          log.error('[Proxy] fetchAvailableModels forward request timed out');
+          googleReq.destroy();
+          respondWithFallbackOrError(504, 'Google fetchAvailableModels timed out');
+        });
+
+        googleReq.on('error', (err: any) => {
+          googleReq.setTimeout(0);
+          const isTransient = /ECONNRESET|socket hang up|ETIMEDOUT|TLS connection|EPIPE|EAI_AGAIN|ENOTFOUND|ECONNABORTED/i.test(err?.message || '');
+          const delays = [250, 650, 1400];
+          if (isTransient && fetchRetryCount < delays.length && !res.headersSent && !res.destroyed && !res.writableEnded) {
+            const delayMs = delays[fetchRetryCount++];
+            log.warn(`[Proxy] Transient fetchAvailableModels socket error (${err?.message}); retrying in ${delayMs}ms (${fetchRetryCount}/${delays.length})`);
+            setTimeout(runFetchModels, delayMs);
+            return;
+          }
+          log.error('[Proxy] Forwarding fetchAvailableModels failed:', err);
+          respondWithFallbackOrError(502, `Google fetchAvailableModels failed: ${err?.message || 'network error'}`);
+        });
+
+        if (fullBody && fullBody.length > 0) {
+          googleReq.write(fullBody);
+        }
+        googleReq.end();
+      };
+      runFetchModels();
       return;
     }
 
@@ -1373,30 +1767,48 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
 
       const mdlOptions: https.RequestOptions = { method: 'GET', headers: mdlHeaders as Record<string, string> };
 
-      const googleReq = require('./networkRoute').requestGoogle(parsedUrl, mdlOptions, (googleRes: http.IncomingMessage) => {
-        // P0-5: Timeout for models list forward request (30s)
-        googleReq.setTimeout(30_000, () => {
-          log.error('[Proxy] Models list forward request timed out');
-          googleReq.destroy();
-          if (!res.headersSent) {
-            const customModels = loadCustomModels();
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(
-              JSON.stringify({
-                models: customModels.map((m) => ({
-                  name: m.name,
-                  displayName: m.displayName,
-                  description: m.description,
-                  supportedGenerationMethods: ['generateContent'],
-                })),
-              }),
-            );
-          }
-        });
+      const respondModelsErrorOrCustom = (statusCode: number, errorMessage: string) => {
+        if (res.headersSent || res.destroyed || res.writableEnded) return;
+        const customModels = loadCustomModels();
+        if (customModels.length === 0) {
+          res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { code: statusCode, message: errorMessage } }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            models: customModels.map((m) => ({
+              name: m.name,
+              displayName: m.displayName,
+              description: m.description,
+              supportedGenerationMethods: ['generateContent'],
+            })),
+          }),
+        );
+      };
 
+      const googleReq = require('./networkRoute').requestGoogle(parsedUrl, mdlOptions, (googleRes: http.IncomingMessage) => {
         let googleBody = '';
         googleRes.on('data', (chunk) => (googleBody += chunk));
+        googleRes.on('error', () => {
+          googleReq.setTimeout(0);
+          respondModelsErrorOrCustom(502, 'Google models list stream failed');
+        });
         googleRes.on('end', () => {
+          googleReq.setTimeout(0);
+          if (res.headersSent || res.destroyed || res.writableEnded) return;
+          const status = googleRes.statusCode || 502;
+          if (status >= 400) {
+            const customModels = loadCustomModels();
+            if (status === 401 || status === 403 || customModels.length === 0) {
+              res.writeHead(status, { 'Content-Type': 'application/json' });
+              res.end(googleBody);
+              return;
+            }
+            respondModelsErrorOrCustom(status, `Upstream HTTP ${status}`);
+            return;
+          }
           try {
             const googleJson = JSON.parse(googleBody) as { models?: unknown[] };
             const customModels = loadCustomModels();
@@ -1423,37 +1835,22 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify(googleJson));
           } catch (err) {
-            log.error('[Proxy] Google list models failed, returning custom models list only:', err);
-            const customModels = loadCustomModels();
-            const mappedCustom = customModels.map((m) => ({
-              name: 'models/' + generateModelPlaceholderId(m),
-              version: '1.0',
-              displayName: m.displayName,
-              description: m.description,
-              inputTokenLimit: detectModelCapabilities(m).maxTokens,
-              outputTokenLimit: detectModelCapabilities(m).maxOutputTokens,
-              supportedGenerationMethods: ['generateContent', 'countTokens'],
-            }));
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ models: mappedCustom }));
+            log.error('[Proxy] Google list models failed:', err);
+            respondModelsErrorOrCustom(502, 'Invalid Google models list JSON');
           }
         });
       });
 
-      googleReq.on('error', (err) => {
+      googleReq.setTimeout(30_000, () => {
+        log.error('[Proxy] Models list forward request timed out');
+        googleReq.destroy();
+        respondModelsErrorOrCustom(504, 'Google models list timed out');
+      });
+
+      googleReq.on('error', (err: any) => {
+        googleReq.setTimeout(0);
         log.error('[Proxy] Google models list request error:', err);
-        const customModels = loadCustomModels();
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            models: customModels.map((m) => ({
-              name: m.name,
-              displayName: m.displayName,
-              description: m.description,
-              supportedGenerationMethods: ['generateContent'],
-            })),
-          }),
-        );
+        respondModelsErrorOrCustom(502, `Google models list error: ${err?.message || 'network error'}`);
       });
       googleReq.end();
       return;
@@ -1472,10 +1869,7 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
         );
         if (modelName) {
           const customModels = loadCustomModels();
-          const matchedCustomModel = customModels.find((m) => {
-            const enumName = generateModelPlaceholderId(m);
-            return m.name === modelName || toSlug(m) === modelName || enumName === modelName || enumName === modelId;
-          });
+          const matchedCustomModel = findMatchingCustomModel(customModels, modelName, modelId);
           if (matchedCustomModel) {
             log.info(
               `[Proxy] Intercepting Cloud Code generation for custom model: ${modelName} => ${matchedCustomModel.displayName}`,
@@ -1517,15 +1911,7 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
         return;
       }
       const customModels = loadCustomModels();
-      const matchedCustomModel = customModels.find((m) => {
-        const enumName = generateModelPlaceholderId(m);
-        return (
-          m.name === matchedModelName ||
-          toSlug(m) === matchedModelName ||
-          enumName === matchedModelName ||
-          'models/' + enumName === matchedModelName
-        );
-      });
+      const matchedCustomModel = findMatchingCustomModel(customModels, matchedModelName);
 
       if (matchedCustomModel) {
         try {
@@ -1555,7 +1941,7 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
 
 // ─── Server Start/Stop ────────────────────────────────────────────────────
 
-export async function startProxy(): Promise<number> {
+export async function startProxy(preferredPortOverride?: number): Promise<number> {
   if (stoppingProxy) await stoppingProxy;
   if (server?.listening && proxyPort) return proxyPort;
   if (startingProxy) return startingProxy;
@@ -1576,10 +1962,11 @@ export async function startProxy(): Promise<number> {
   }
 
   const requiredPort = getRequiredProxyPort(app.getAppPath());
+  const targetPort = requiredPort ?? (preferredPortOverride && preferredPortOverride > 0 ? preferredPortOverride : 50999);
   const newServer = http.createServer(handleRequest);
   server = newServer;
   startCleanupInterval();
-  startingProxy = listenProxy(newServer, requiredPort ?? 50999, requiredPort === undefined)
+  startingProxy = listenProxy(newServer, targetPort, requiredPort === undefined)
     .then((port) => {
       proxyPort = port;
       log.info(`[Proxy] Server listening on http://127.0.0.1:${proxyPort}`);

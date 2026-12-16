@@ -4,7 +4,7 @@
  */
 
 import * as path from 'path';
-import log from 'electron-log';
+import log from '../../safeLog';
 
 // ─── Types ────────────────────────────────────────────────────────────────
 

@@ -34,4 +34,28 @@ describe('Codex .plus theme', () => {
     (dom.window.document.querySelector('.codex-effort-model') as HTMLButtonElement).click(); const modelNames = Array.from(dom.window.document.querySelectorAll('.codex-model-option')).map(x => x.textContent); expect(modelNames).toContain('Claude'); expect(modelNames).toContain('Claude (Thinking)');
     dispose(); ext.dispose(); expect(dom.window.document.querySelector('.codex-nav-rail')).toBeNull(); expect((dom.window.document.querySelector('[data-testid="model-selector-trigger"]') as HTMLElement).style.display).toBe('');
   });
+
+  it('keeps native projects/chats visible, exposes sidebar toggle and add-project buttons, and does not hijack layout on startup', () => {
+    const plusSource = readFileSync('themes/codex-desktop.plus', 'utf8');
+    const css = plusSource.slice(plusSource.indexOf('\n@css\n') + 6);
+    expect(css).not.toContain('.codex-sidebar-brand + .shrink-0');
+    expect(css).not.toContain('[data-testid="sidebar-navigation-items"] > :not([data-testid="new-conversation-button"])');
+    const preloadSource = readFileSync('src/customPreload.ts', 'utf8');
+    const match = /function compilePlusTheme[\s\S]*?\n\}/.exec(preloadSource)!;
+    const js = ts.transpileModule(match[0] + '\nthis.compilePlusTheme = compilePlusTheme;', { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
+    const ctx: any = {};
+    runInNewContext(js, ctx);
+    const compiled = ctx.compilePlusTheme(plusSource);
+    const setMode = vi.fn(() => true);
+    const dom = new JSDOM('<body><div role="navigation" aria-label="Sidebar"><button data-testid="sidebar-toggle"></button><button data-testid="sidebar-add-project-button"></button></div></body>', { url: 'http://localhost/' });
+    const click = vi.fn(() => true);
+    const api = { ui: { find: (s: string) => dom.window.document.querySelector(s), click, replace: () => () => {} }, models: { get: () => ({ ready: false, selected: null, options: [] }), effort: () => ({ selected: null, options: [] }), select: async () => true, setEffort: async () => true, subscribe: () => () => {} }, permissions: { get: () => ({ available: false, selected: '' }) }, layout: { get: () => 'code', set: setMode, identity: async () => ({ name: 'A', email: '' }), openSettings: vi.fn(), openAccounts: vi.fn() } };
+    const dispose = new Function('document', 'window', 'api', 'MutationObserver', 'HTMLElement', 'KeyboardEvent', 'requestAnimationFrame', 'cancelAnimationFrame', compiled.script)(dom.window.document, dom.window, api, dom.window.MutationObserver, dom.window.HTMLElement, dom.window.KeyboardEvent, (cb: any) => setTimeout(cb, 0), clearTimeout);
+    expect(setMode).not.toHaveBeenCalled();
+    expect(dom.window.document.querySelector('[aria-label="Добавить проект"]')).not.toBeNull();
+    expect(dom.window.document.querySelector('[aria-label="Боковая панель"]')).not.toBeNull();
+    (dom.window.document.querySelector('[aria-label="Добавить проект"]') as HTMLButtonElement).click();
+    expect(click).toHaveBeenCalledWith('[data-testid="sidebar-add-project-button"]');
+    dispose();
+  });
 });

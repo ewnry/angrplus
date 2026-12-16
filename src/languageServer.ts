@@ -4,6 +4,7 @@ import { shellEnvSync } from 'shell-env';
 import * as fs from 'fs';
 import path from 'path';
 import * as readline from 'readline';
+import * as net from 'net';
 import { PassThrough } from 'stream';
 import { getLsLogPath, getAppDataDirName, getActivePortFilePath } from './paths';
 import { LS_CERT_FINGERPRINT } from './constants';
@@ -15,6 +16,7 @@ import { startProxy, stopProxy } from './proxy';
 // ---------------------------------------------------------------------------
 
 const LS_STARTUP_TIMEOUT_MS = 60000;
+const AG_LS_PROXY_READY_TIMEOUT_MS = 5000;
 
 // ---------------------------------------------------------------------------
 // Crash Monitoring Constants
@@ -169,6 +171,46 @@ function setupNodeModules(env: Record<string, string | undefined>, modules: Node
   }
 }
 
+/** Wait for Antigravity's transient loopback proxy before handing it to Go. */
+async function ensureAgLsProxyReady(env: Record<string, string | undefined>): Promise<void> {
+  const value = env.AG_LS_PROXY?.trim();
+  if (!value) return;
+  let url: URL;
+  try {
+    url = new URL(value.includes('://') ? value : `http://${value}`);
+  } catch {
+    delete env.AG_LS_PROXY;
+    console.warn('[LanguageServer] Invalid AG_LS_PROXY; using direct Google connection.');
+    return;
+  }
+  if (!['localhost', '127.0.0.1', '::1'].includes(url.hostname.toLowerCase())) return;
+  const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    delete env.AG_LS_PROXY;
+    console.warn('[LanguageServer] Invalid local AG_LS_PROXY port; using direct Google connection.');
+    return;
+  }
+  const deadline = Date.now() + AG_LS_PROXY_READY_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const ready = await new Promise<boolean>((resolve) => {
+      const socket = net.createConnection({ host: url.hostname, port });
+      const finish = (value: boolean) => {
+        socket.removeAllListeners();
+        socket.destroy();
+        resolve(value);
+      };
+      socket.setTimeout(500);
+      socket.once('connect', () => finish(true));
+      socket.once('error', () => finish(false));
+      socket.once('timeout', () => finish(false));
+    });
+    if (ready) return;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  delete env.AG_LS_PROXY;
+  console.warn('[LanguageServer] AG_LS_PROXY did not start; using direct Google connection.');
+}
+
 /**
  * Spawn the language server and resolve with a LanguageServerHandle once
  * the LS reports its HTTP port. Rejects on timeout or unexpected exit
@@ -227,6 +269,7 @@ export function startLanguageServer(port: number, csrf: string, headless?: boole
     // Electron apps don't inherit shell environment variables when they are not launched through the terminal.
     // We need to load the shell env explicitly so the language server can discover tools in the user's environment.
     const env: Record<string, string | undefined> = { ...process.env, ...shellEnvSync() };
+    await ensureAgLsProxyReady(env);
     // We don't read the file to avoid adding start up latency.
     // LS will read when browser recording encoder is invoked.
     env['AGY_BROWSER_ACTIVE_PORT_FILE'] = getActivePortFilePath();

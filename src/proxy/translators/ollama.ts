@@ -8,7 +8,7 @@
  *   - User-friendly error message translation
  */
 
-import log from 'electron-log';
+import log from '../../safeLog';
 
 // ─── Re-export all OpenAI translator functions ────────────────────────────
 // The registry auto-discovers these by naming convention:

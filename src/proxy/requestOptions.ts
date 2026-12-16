@@ -8,10 +8,20 @@ export interface GeminiBody {
 }
 
 /** Conservative estimate, not a tokenizer. Drop whole oldest turns, never half a tool exchange. */
-export function trimContext(body: GeminiBody, contextWindow?: number, maxOutputTokens = 0): GeminiBody {
+export function trimContext(body: GeminiBody, contextWindow?: number, maxOutputTokens = 0, strict = true): GeminiBody {
   if (!contextWindow) return body;
   const budget = contextWindow - maxOutputTokens;
-  const estimate = (value: unknown) => Math.ceil(Buffer.byteLength(JSON.stringify(value), 'utf8') / 3);
+  const estimate = (value: unknown) => {
+    let mediaTokens = 0;
+    const json = JSON.stringify(value, (key, entry) => {
+      if (key === 'inlineData' && entry && typeof entry === 'object') {
+        mediaTokens += 1024;
+        return '[media]';
+      }
+      return entry;
+    });
+    return Math.ceil(Buffer.byteLength(json || '', 'utf8') / 3) + mediaTokens;
+  };
   const groups: NonNullable<GeminiBody['contents']>[] = [];
   for (const content of body.contents || []) {
     const startsTurn = content.role !== 'model' && !content.parts?.some((part) => part.functionResponse);
@@ -23,7 +33,7 @@ export function trimContext(body: GeminiBody, contextWindow?: number, maxOutputT
     groups.shift();
     result.contents = groups.flat();
   }
-  if (estimate(result) > budget)
+  if (strict && estimate(result) > budget)
     throw new Error('The latest turn, system instructions and tools exceed the configured contextWindow.');
   return result;
 }

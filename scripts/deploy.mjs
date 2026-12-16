@@ -19,6 +19,7 @@ const ORIGINAL_URL = Buffer.from('https://daily-cloudcode-pa.googleapis.com');
 const PATCHED_URL = Buffer.from('http://localhost:50999/v1internal/xxxxxxx');
 export const REQUIRED_BUILD_FILES = [
   'desktop.js',
+  'liveReload.js',
   'pluginRuntime.js',
   'pluginUI.js',
   'pluginCatalog.js',
@@ -44,7 +45,9 @@ export const REQUIRED_BUILD_FILES = [
   'accountPool.js',
   'plusUpdater.js',
   'providers.js',
+  'safeLog.js',
   'proxy.js',
+  'logCollector.js',
   'cryptoStore.js',
   'schemaValidator.js',
   'proxy/registry.js',
@@ -284,51 +287,54 @@ function binaryPlan(resources, requested) {
   const bytes = fs.readFileSync(binary);
   const originalFound = bytes.includes(ORIGINAL_URL);
   const patchedFound = bytes.includes(PATCHED_URL);
-  let changed = false;
-
-  // Auto-patch hasValidAuth=true (MANAGER_GATE_X64) for x64 Windows binary
-  const sigAuth = /\x80\x78\x08\x00\x74[\s\S]\x48\x8b[\s\S]\x24[\s\S]\x48\x89[\s\S]\x60/g;
-  const patchAuth = Buffer.from([0xc6, 0x40, 0x08, 0x01, 0x90, 0x90]);
-  const binaryStr = bytes.toString('binary');
-  const authMatches = [...binaryStr.matchAll(sigAuth)];
-  const patchedAuthMatches = [...binaryStr.matchAll(/\xc6\x40\x08\x01\x90\x90\x48\x8b[\s\S]\x24[\s\S]\x48\x89[\s\S]\x60/g)];
-  const peOffset = bytes.length >= 64 && bytes[0] === 0x4d && bytes[1] === 0x5a ? bytes.readUInt32LE(0x3c) : -1;
-  const isX64Pe = peOffset >= 0 && peOffset + 6 <= bytes.length && bytes.readUInt32LE(peOffset) === 0x4550 && bytes.readUInt16LE(peOffset + 4) === 0x8664;
-  if (authMatches.length > 1 || patchedAuthMatches.length > 1 || (authMatches.length && patchedAuthMatches.length) ||
-      (isX64Pe && authMatches.length + patchedAuthMatches.length !== 1)) {
-    fail('BINARY_NOT_SUPPORTED', 'The x64 language-server geo gate is missing or ambiguous. This version is too new or incompatible; wait for a patch update. No application files changed.');
+  const matches = [];
+  const byteAt = (offset, value) => bytes[offset] === value;
+  const match = (offset, values) => values.every(([relative, value]) => byteAt(offset + relative, value));
+  for (let offset = 0; offset + 30 <= bytes.length; offset += 1) {
+    const setup = [
+      [6, 0x48], [7, 0x8b], [8, 0x94], [9, 0x24],
+      [14, 0x48], [15, 0x89], [16, 0x50], [17, 0x60],
+      [18, 0x48], [19, 0x8b], [20, 0x94], [21, 0x24],
+      [26, 0x48], [27, 0x89], [28, 0x50], [29, 0x68],
+    ];
+    if (match(offset, [[0, 0x80], [1, 0x78], [2, 0x08], [3, 0x00], [4, 0x74], ...setup]))
+      matches.push({ offset, mode: 'unpatched' });
+    if (match(offset, [[0, 0xc6], [1, 0x40], [2, 0x08], [3, 0x01], [4, 0x90], [5, 0x90], ...setup]))
+      matches.push({ offset, mode: 'fixed' });
   }
-  const authMatch = authMatches[0];
-  if (authMatch) {
-    patchAuth.copy(bytes, authMatch.index);
-    changed = true;
+  for (let offset = 0; offset + 15 <= bytes.length; offset += 1) {
+    const standard = [[0, 0x80], [1, 0x78], [2, 0x08], [3, 0x00], [4, 0x74], [6, 0x48], [7, 0x8b], [9, 0x24], [11, 0x48], [12, 0x89], [14, 0x60]];
+    if (match(offset, standard)) matches.push({ offset, mode: 'unpatched' });
+    const standardFixed = [[0, 0xc6], [1, 0x40], [2, 0x08], [3, 0x01], [4, 0x90], [5, 0x90], [6, 0x48], [7, 0x8b], [9, 0x24], [11, 0x48], [12, 0x89], [14, 0x60]];
+    if (match(offset, standardFixed)) matches.push({ offset, mode: 'fixed' });
   }
-
-  if (requested) {
-    if (
-      bytes[0] !== 0x4d ||
-      bytes[1] !== 0x5a ||
-      ORIGINAL_URL.length !== PATCHED_URL.length ||
-      (!originalFound && !patchedFound)
-    ) {
-      fail(
-        'BINARY_NOT_SUPPORTED',
-        'Expected a Windows PE language server with the recognized Cloud Code endpoint. No binary was changed.',
-      );
-    }
-    if (originalFound) {
+  const unpatched = matches.filter((entry) => entry.mode === 'unpatched');
+  const fixed = matches.filter((entry) => entry.mode === 'fixed');
+  if (unpatched.length && fixed.length) fail('BINARY_NOT_SUPPORTED', 'The x64 language-server auth gate is mixed or partially patched. No binary was changed.');
+  if (!matches.length) {
+    if (requested && originalFound && ORIGINAL_URL.length === PATCHED_URL.length) {
+      const patched = Buffer.from(bytes);
       let offset = 0;
-      while ((offset = bytes.indexOf(ORIGINAL_URL, offset)) !== -1) {
-        PATCHED_URL.copy(bytes, offset);
+      while ((offset = patched.indexOf(ORIGINAL_URL, offset)) !== -1) {
+        PATCHED_URL.copy(patched, offset);
         offset += PATCHED_URL.length;
       }
-      changed = true;
+      return { mode: 'fixed', bytes: patched };
     }
+    const peOffset = bytes.length >= 64 && bytes[0] === 0x4d && bytes[1] === 0x5a ? bytes.readUInt32LE(0x3c) : -1;
+    const isX64Pe = peOffset >= 0 && peOffset + 6 <= bytes.length && bytes.readUInt32LE(peOffset) === 0x4550 && bytes.readUInt16LE(peOffset + 4) === 0x8664;
+    if (requested || isX64Pe) fail('BINARY_NOT_SUPPORTED', 'The x64 language-server auth gate is missing or unsupported. No binary was changed.');
+    return { mode: patchedFound ? 'fixed' : originalFound ? 'dynamic' : 'unknown', bytes: null };
   }
-  if (changed) {
-    return { mode: patchedFound || (requested && originalFound) ? 'fixed' : 'dynamic', bytes };
-  }
-  return { mode: patchedFound ? 'fixed' : originalFound ? 'dynamic' : 'unknown', bytes: null };
+  if (unpatched.length > 1 || fixed.length > 1) fail('BINARY_NOT_SUPPORTED', 'The x64 language-server auth gate is ambiguous. No binary was changed.');
+  const gate = unpatched[0] || fixed[0];
+  if (gate.mode === 'fixed') return { mode: 'fixed', bytes: null };
+  const peOffset = bytes.length >= 64 && bytes[0] === 0x4d && bytes[1] === 0x5a ? bytes.readUInt32LE(0x3c) : -1;
+  const isX64Pe = peOffset >= 0 && peOffset + 6 <= bytes.length && bytes.readUInt32LE(peOffset) === 0x4550 && bytes.readUInt16LE(peOffset + 4) === 0x8664;
+  if (!requested && !isX64Pe) return { mode: 'dynamic', bytes: null };
+  const patched = Buffer.from(bytes);
+  Buffer.from([0xc6, 0x40, 0x08, 0x01, 0x90, 0x90]).copy(patched, gate.offset);
+  return { mode: 'fixed', bytes: patched };
 }
 export function preflight(options = {}) {
   const resources = resolveResources(options.resources, options.platform, options.env);

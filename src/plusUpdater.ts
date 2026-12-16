@@ -14,7 +14,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { app } from 'electron';
 import log from 'electron-log';
 
-export const ANTIGRAVITY_PLUS_VERSION = '2.1.18';
+export const ANTIGRAVITY_PLUS_VERSION = '2.1.21';
 export const DEFAULT_UPDATE_SERVER_URL = 'https://ag.rak.wtf';
 
 export interface RemoteVersionInfo {

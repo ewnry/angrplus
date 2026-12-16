@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+﻿import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -484,27 +484,7 @@ describe('optional fixed-port Windows language-server patch', () => {
     expect(() => parseArgs(['--unknown'])).toThrow('USAGE');
   });
 });
-describe('future-version and x64 geo compatibility', () => {
-  function x64Binary(originals: number, patched = 0) {
-    const bytes = Buffer.alloc(1024, 0x90);
-    bytes.write('MZ'); bytes.writeUInt32LE(0x40, 0x3c); bytes.writeUInt32LE(0x4550, 0x40); bytes.writeUInt16LE(0x8664, 0x44);
-    bytes.write(endpoint, 0x200);
-    const gate = Buffer.from([0x80,0x78,0x08,0x00,0x74,0x0a,0x48,0x8b,0x01,0x24,0x02,0x48,0x89,0x03,0x60]);
-    for (let i=0;i<originals;i++) gate.copy(bytes, 0x100 + i*0x20);
-    for (let i=0;i<patched;i++) { const ready = Buffer.from(gate); Buffer.from([0xc6,0x40,0x08,0x01,0x90,0x90]).copy(ready); ready.copy(bytes,0x180+i*0x20); }
-    return bytes;
-  }
-  it('changes only the unique geo gate and restores the original binary', async () => {
-    const f=await fixture(),binary=path.join(f.resources,'bin/language_server.exe'),original=x64Binary(1); put(binary,original);
-    const before=fingerprint(f.resources); preflight(f); expect(fingerprint(f.resources)).toEqual(before);
-    await deploy(f); const expected=Buffer.from(original); Buffer.from([0xc6,0x40,0x08,0x01,0x90,0x90]).copy(expected,0x100); expect(fs.readFileSync(binary)).toEqual(expected);
-    await deploy(f); expect(fs.readFileSync(binary)).toEqual(expected);
-    await deploy({resources:f.resources,restore:true}); expect(fingerprint(f.resources)).toEqual(before);
-  });
-  it.each([[0,0],[2,0],[1,1],[0,2]])('refuses missing or ambiguous geo anchors (%i,%i) before any write', async (originals,patched) => {
-    const f=await fixture(); put(path.join(f.resources,'bin/language_server.exe'),x64Binary(originals,patched)); const before=fingerprint(f.resources);
-    await expect(deploy(f)).rejects.toThrow('BINARY_NOT_SUPPORTED'); expect(fingerprint(f.resources)).toEqual(before); expect(fs.existsSync(path.join(f.resources,'.antigravity-model-patch'))).toBe(false);
-  });
+describe('future-version compatibility', () => {
   it('accepts future versions when every runtime rule matches, preserving vendor files', async () => {
     const f=await fixture(); await installVendor(f.root,f.resources,'9.0.0'); expect((await deploy({...f,check:true})).version).toBe('9.0.0');
     await deploy(f); const pkg=JSON.parse(readArchive(f.resources,'package.json')); expect(pkg.version).toBe('9.0.0'); expect(pkg.vendorField).toBe('retain me'); expect(readArchive(f.resources,'dist/vendor-only.js')).toContain('vendor 9.0.0');

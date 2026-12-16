@@ -13,7 +13,7 @@ vi.mock('node:fs', () => ({
 }));
 vi.mock('node:https', () => ({ request: vi.fn() }));
 vi.mock('../networkRoute', async () => { const client = await import('node:https'); return { requestGoogle: (...args: any[]) => (client.request as any)(...args) }; });
-import { loadPoolConfig, savePoolConfig, refreshPooledAccount, type PooledAccount } from '../accountPool';
+import { loadPoolConfig, savePoolConfig, refreshPooledAccount, fetchAccountQuota, type PooledAccount } from '../accountPool';
 
 afterEach(() => vi.clearAllMocks());
 describe('pool OAuth concurrency', () => {
@@ -37,5 +37,48 @@ describe('pool OAuth concurrency', () => {
     const refreshed = await first;
     expect(refreshed.cooldownUntil).toBe(123456);
     expect(loadPoolConfig().accounts[0]).toMatchObject({ accessToken: 'fixture-access', modelCooldowns: { claude: 987654 } });
+  });
+
+  it('falls back to fetchAvailableModels and classifies 5h vs weekly windows when retrieveUserQuotaSummary returns 403', async () => {
+    const account: PooledAccount = {
+      id: 'b',
+      email: 'trial@example.invalid',
+      refreshToken: 'fixture-refresh',
+      accessToken: 'fixture-access',
+      expiresAt: Date.now() + 3600_000,
+      clientId: 'fixture',
+      cooldownUntil: 0,
+    };
+    disk.current = JSON.stringify({ accounts: [account] });
+    const reset5h = new Date(Date.now() + 4 * 3600 * 1000).toISOString();
+    const reset7d = new Date(Date.now() + 6 * 24 * 3600 * 1000).toISOString();
+    vi.mocked(https.request).mockImplementation(((url: URL, _options: any, callback: any) => {
+      const req = Object.assign(new EventEmitter(), { write: vi.fn(), end: vi.fn(), setTimeout: vi.fn(), destroy: vi.fn() });
+      queueMicrotask(() => {
+        if (String(url).includes('retrieveUserQuotaSummary')) {
+          const res = Object.assign(new EventEmitter(), { statusCode: 403 });
+          callback(res);
+          res.emit('data', JSON.stringify({ error: { code: 403, status: 'PERMISSION_DENIED' } }));
+          res.emit('end');
+        } else {
+          const res = Object.assign(new EventEmitter(), { statusCode: 200 });
+          callback(res);
+          res.emit('data', JSON.stringify({
+            models: {
+              'gemini-3.5-flash-lite': { displayName: 'Gemini 3.5 Flash Lite', quotaInfo: { remainingFraction: 0.9, resetTime: reset5h } },
+              'gemini-4-hydrogen-sonar': { displayName: 'Gemini 4 Hydrogen', quotaInfo: { remainingFraction: 0.6, resetTime: reset7d } },
+            },
+          }));
+          res.emit('end');
+        }
+      });
+      return req;
+    }) as any);
+
+    const quota = await fetchAccountQuota(account);
+    expect(quota?.remainingFraction).toBeCloseTo(0.6, 4);
+    const geminiGroup = quota?.groups?.find((g) => g.displayName === 'Gemini');
+    expect(geminiGroup?.buckets.find((b) => b.id === 'gemini-3.5-flash-lite')?.window).toBe('5h');
+    expect(geminiGroup?.buckets.find((b) => b.id === 'gemini-4-hydrogen-sonar')?.window).toBe('weekly');
   });
 });

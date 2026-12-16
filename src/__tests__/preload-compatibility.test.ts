@@ -1,12 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { runInNewContext } from 'node:vm';
-import ts from 'typescript';
+import { buildSync } from 'esbuild';
 
-const preload = ts.transpileModule(readFileSync(path.resolve('src/customPreload.ts'), 'utf8'), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-}).outputText;
+const preload = buildSync({
+  entryPoints: [path.resolve('src/customPreload.ts')],
+  bundle: true,
+  write: false,
+  platform: 'browser',
+  target: 'es2020',
+  format: 'cjs',
+  external: ['electron'],
+}).outputFiles[0].text;
 const modelsUrl = 'http://localhost:50999/fetchAvailableModels';
 const customModel = { name: 'example', displayName: 'Example', externalModelName: 'example-model' };
 

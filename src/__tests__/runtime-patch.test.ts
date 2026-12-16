@@ -64,15 +64,16 @@ function serverFixture(source = vendorServer) {
   const exports: Record<string, (...args: unknown[]) => Promise<{ args: string[]; wsl?: unknown }>> = {};
   const record = vi.fn();
   const startProxy = vi.fn().mockResolvedValue(61001);
+  const setUpstreamCloudCodeEndpoint = vi.fn();
   runInNewContext(patched, {
     exports,
     record,
     require: (name: string) => {
       expect(name).toBe('./modelPatch/proxy');
-      return { startProxy };
+      return { startProxy, setUpstreamCloudCodeEndpoint };
     },
   });
-  return { exports, record, startProxy };
+  return { exports, record, startProxy, setUpstreamCloudCodeEndpoint };
 }
 
 describe('vendor runtime adapter', () => {
@@ -139,6 +140,7 @@ electron_1.app.whenReady().then(() => hostBridge.start()).catch(() => { hasStart
     expect(f.record).not.toHaveBeenCalled();
     resolvePort!(61005);
     const { args } = await pending;
+    expect(f.setUpstreamCloudCodeEndpoint).toHaveBeenCalledWith('https://daily-cloudcode-pa.googleapis.com');
     for (const flag of ['--api_server_url', '--cloud_code_endpoint', '--inference_api_server_url']) {
       expect(args[args.indexOf(flag) + 1]).toBe('http://127.0.0.1:61005');
     }

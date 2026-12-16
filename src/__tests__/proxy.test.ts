@@ -197,3 +197,67 @@ describe('parseRetryAfter', () => {
     expect(parseRetryAfter({ 'retry-after': '' })).toBe(0);
   });
 });
+
+describe('findMatchingCustomModel with active hint disambiguation', () => {
+  it('prefers the model matching setActiveSelectedModelHint when placeholder slots collide', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { runInNewContext } = await import('node:vm');
+    const ts = await import('typescript');
+    const code = ts.transpileModule(readFileSync(path.resolve('src/proxy.ts'), 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+    }).outputText;
+    const modExports: any = {};
+    const noop = () => {};
+    runInNewContext(code, {
+      exports: modExports,
+      module: { exports: modExports },
+      require: (name: string) => {
+        if (name === 'electron') return { app: { getPath: () => '/mock' } };
+        if (name === 'electron-log') return { info: noop, warn: noop, error: noop, debug: noop };
+        if (name === 'fs') return { existsSync: () => false };
+        if (name === 'path') return path;
+        return {};
+      },
+      console,
+      process,
+      Buffer,
+      URL,
+      setTimeout,
+      clearTimeout,
+    });
+
+    const { findMatchingCustomModel, setActiveSelectedModelHint } = modExports;
+    const modelA = {
+      name: 'nano-banana-2-1',
+      displayName: 'Nano Banana 2.1',
+      baseUrl: 'https://example.com',
+      apiKey: 'k',
+      externalModelName: 'nano-banana-2.1',
+      enabled: true,
+    } as any;
+
+    const idA = generateModelPlaceholderId(modelA);
+    let suffix = 0;
+    let modelC: any;
+    while (true) {
+      modelC = {
+        name: `alt-model-${suffix}`,
+        displayName: `Alt Model ${suffix}`,
+        baseUrl: 'https://example.com',
+        apiKey: 'k',
+        externalModelName: `alt-model-${suffix}`,
+        enabled: true,
+      };
+      if (generateModelPlaceholderId(modelC) === idA) break;
+      suffix++;
+    }
+
+    setActiveSelectedModelHint('');
+    expect(findMatchingCustomModel([modelA, modelC], idA)?.name).toBe(modelA.name);
+
+    setActiveSelectedModelHint(modelC.displayName);
+    expect(findMatchingCustomModel([modelA, modelC], idA)?.name).toBe(modelC.name);
+
+    setActiveSelectedModelHint('');
+  });
+});

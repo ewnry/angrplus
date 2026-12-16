@@ -10,7 +10,7 @@ const code = ts.transpileModule(readFileSync(path.resolve('src/proxy.ts'), 'utf8
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 
-async function request(status: number, body: string, options: {fallback?:boolean;nativeModel?:string;rotate?:boolean;accounts?:number;standby?:boolean;cancel?:boolean} = {}) {
+async function request(status: number, body: string, options: {fallback?:boolean;nativeModel?:string;rotate?:boolean;accounts?:number;standby?:boolean;cancel?:boolean;url?:string;headers?:Record<string,string>} = {}) {
   const account = { id: 'a', email: 'a@example.invalid', accessToken: 'fixture' };
   const standby = {id:'b',accessToken:'fixture2'};
   const reportAccountExhaustion = vi.fn(async () => ({ nextAccount: options.standby && reportAccountExhaustion.mock.calls.length === 1 ? standby : null }));
@@ -25,7 +25,8 @@ async function request(status: number, body: string, options: {fallback?:boolean
   });
   const modules: Record<string, unknown> = {
     http: {}, https: { request: upstreamRequest }, fs: {}, path,
-    electron: { app: {} }, 'electron-log': { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    electron: { app: {} }, './safeLog': { __esModule: true, default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } },
+    'electron-log': { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     './geminiFallback': fallback, './proxy/customRequest': {runCustomModelRequest,recordGenerationStart:vi.fn(),recordGenerationEnd:vi.fn()},
     './accountPool': { loadPoolConfig: () => ({ accounts: options.accounts === 0 ? [] : options.accounts === 1 ? [account] : [account, standby], activeAccountId: 'a', autoHotswap: options.rotate !== false, geminiFallbackModel:options.fallback ? 'selected' : '' }),
       getEffectiveAccountForRequest: async () => ({ account, didHotSwap: false }), reportAccountExhaustion },
@@ -35,7 +36,7 @@ async function request(status: number, body: string, options: {fallback?:boolean
     fixtureModels:[{name:'selected',displayName:'BYOK',provider:'google',externalModelName:'gemini-flash',apiKey:'fixture-key',apiUrl:'https://generativelanguage.googleapis.com',fallbackModels:['other-paid'],contextWindow:10}],
     exports, require: (name: string) => modules[name] || {}, console, process, URL, Buffer, setTimeout, clearTimeout,
   });
-  const req = Object.assign(new EventEmitter(), { url: '/v1internal:streamGenerateContent', method: 'POST', headers: {} });
+  const req = Object.assign(new EventEmitter(), { url: options.url || '/v1internal:streamGenerateContent', method: 'POST', headers: options.headers || {} });
   let finish: () => void;
   const done = new Promise<void>((resolve) => { finish = resolve; });
   const res = Object.assign(new EventEmitter(), { headersSent: false, writableEnded: false, destroyed: false,
@@ -61,6 +62,11 @@ describe('Google hot-swap error forwarding', () => {
     const f = await request(403, body);
     expect(f.reportAccountExhaustion).not.toHaveBeenCalled();
     expect(f.res.end).toHaveBeenCalledWith(Buffer.from(body));
+  });
+  it.each(['/v1internal:loadCodeAssist', '/v1internal:onboardUser'])('preserves caller Authorization on %s instead of overriding with pool account', async (url) => {
+    const f = await request(200, '{}', { url, headers: { authorization: 'Bearer caller-token' } });
+    const [, upstreamOptions] = f.upstreamRequest.mock.calls[0] as any;
+    expect(upstreamOptions.headers.authorization).toBe('Bearer caller-token');
   });
 });
 

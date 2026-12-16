@@ -17,7 +17,8 @@ it('rewrites the actual proxy envelope before HTTPS forwarding and adds only one
   const modules:any = {
     './accountPool':{loadPoolConfig:()=>({accounts:[]})}, http:{}, https:{request:vi.fn((_url,_options,callback)=>{
       upstream=Object.assign(new EventEmitter(),{destroyed:false,setTimeout:vi.fn(),write:vi.fn((chunk)=>{written+=chunk.toString()}),destroy:vi.fn(),end:()=>queueMicrotask(()=>{callback(response);for(let i=0;i<30;i++)response.emit('data',Buffer.from('data: {"text":"ok"}\n\n'));response.emit('end')})});return upstream;
-    })}, fs:{},path,electron:{app:{}},'electron-log':{info:vi.fn(),warn:vi.fn(),error:vi.fn()},
+    })}, fs:{},path,electron:{app:{}},'./safeLog': { __esModule: true, default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } },
+    'electron-log':{info:vi.fn(),warn:vi.fn(),error:vi.fn()},
     './proxy/loopbackSecurity':{guardLoopbackRequest:()=>true},'./messageRevisions':{...revisions,getMessageRevisionStore:()=>store},
   };
   const exports:any={};runInNewContext(code+'\nexports.handle=handleRequest;', {exports,require:(name:string)=>modules[name]||{},process,console,URL,Buffer,setTimeout,clearTimeout});

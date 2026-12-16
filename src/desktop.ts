@@ -73,8 +73,20 @@ export function install(getLanguageServerPort: () => number): void {
   }
 
   try {
+    const { warmSystemProxy } = require('./networkRoute');
+    if (typeof app?.whenReady === 'function') void app.whenReady().then(() => warmSystemProxy()).catch(() => {});
+  } catch {
+    /* ignore */
+  }
+  try {
     const { setLanguageServerPortResolver } = require('./proxy');
     setLanguageServerPortResolver(getLanguageServerPort);
+  } catch {
+    /* ignore */
+  }
+  try {
+    const liveReload = require('./liveReload');
+    liveReload?.installLiveReload?.(getLanguageServerPort);
   } catch {
     /* ignore */
   }
@@ -330,7 +342,13 @@ export function install(getLanguageServerPort: () => number): void {
     }
 
     session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
-      const proxyPort = getProxyPort();
+      let proxyPort = getProxyPort();
+      try {
+        const liveProxy = require('./liveReload')?.getActiveProxy?.();
+        if (liveProxy && typeof liveProxy.getProxyPort === 'function') proxyPort = liveProxy.getProxyPort();
+      } catch {
+        /* ignore */
+      }
       const lsPort = getLanguageServerPort();
       if (!proxyPort || !lsPort) return callback({});
       const url = new URL(details.url);
@@ -460,6 +478,15 @@ export function install(getLanguageServerPort: () => number): void {
     }
   });
   app.on('will-quit', () => {
+    try {
+      const liveProxy = require('./liveReload')?.getActiveProxy?.();
+      if (liveProxy && typeof liveProxy.stopProxy === 'function') {
+        void liveProxy.stopProxy();
+        return;
+      }
+    } catch {
+      /* ignore */
+    }
     void stopProxy();
   });
 }

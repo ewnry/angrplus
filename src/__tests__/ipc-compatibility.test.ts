@@ -26,14 +26,46 @@ const compiled = new Map(
   ]),
 );
 
+function compileLocalUiModule(fromDir: string, id: string, dependencies: Record<string, unknown>, globals: Record<string, unknown>, cache: Map<string, Record<string, unknown>>): unknown {
+  const fullPath = path.resolve(fromDir, `${id}.ts`);
+  if (cache.has(fullPath)) return cache.get(fullPath);
+  const srcText = readFileSync(fullPath, 'utf8');
+  const transpiled = ts.transpileModule(srcText, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true },
+  }).outputText;
+  const mod = { exports: {} as Record<string, unknown> };
+  cache.set(fullPath, mod.exports);
+  const modDir = path.dirname(fullPath);
+  runInNewContext(transpiled, {
+    module: mod,
+    exports: mod.exports,
+    require: (reqId: string) => {
+      if (Object.hasOwn(dependencies, reqId)) return dependencies[reqId];
+      if (reqId.startsWith('./') || reqId.startsWith('../')) {
+        return compileLocalUiModule(modDir, reqId, dependencies, globals, cache);
+      }
+      throw new Error(`Unexpected dependency: ${reqId}`);
+    },
+    process,
+    console,
+    URL,
+    ...globals,
+  });
+  return mod.exports;
+}
+
 function loadModule(name: string, dependencies: Record<string, unknown>, globals: Record<string, unknown> = {}) {
   const module = { exports: {} as Record<string, Handler> };
+  const uiCache = new Map<string, Record<string, unknown>>();
   runInNewContext(compiled.get(name)!, {
     module,
     exports: module.exports,
     require: (id: string) => {
-      if (!Object.hasOwn(dependencies, id)) throw new Error(`Unexpected dependency: ${id}`);
-      return dependencies[id];
+      if (Object.hasOwn(dependencies, id)) return dependencies[id];
+      if (id.startsWith('./ui/')) {
+        return compileLocalUiModule(path.resolve('src'), id, dependencies, globals, uiCache);
+      }
+      throw new Error(`Unexpected dependency: ${id}`);
     },
     process,
     console,
@@ -294,6 +326,7 @@ describe('standalone custom model addon', () => {
       'storage:google-login-cancel',
       'storage:google-test-account',
       'storage:google-pool-status',
+      'proxy:set-active-model',
       'pool:get-status',
       'pool:capture-native',
       'pool:start-login',
@@ -311,8 +344,32 @@ describe('standalone custom model addon', () => {
       'plus:get-version',
       'plus:check-update',
       'plus:download-and-apply-update',
+      'ls:rpc',
+      'projects:list-meta',
+      'projects:save-meta',
+      'projects:reveal-in-explorer',
+      'projects:pick-folder',
+      'projects:create-folder',
+      'projects:clone',
+      'projects:read-instructions',
+      'projects:write-instructions',
+      'projects:list-recent-files',
+      'workspace:open-external',
     ]);
     expect(fixture.exposed).toEqual({});
+  });
+
+  it('enforces LS ConnectRPC allowlists and safe project instructions/folder validation', async () => {
+    const fixture = createFixture(true);
+    await expect(fixture.invoke('ls:rpc', 'EvilCommand', {})).resolves.toMatchObject({ success: false });
+    await expect(fixture.invoke('projects:create-folder', { name: '../escape' })).resolves.toMatchObject({ success: false });
+    await expect(fixture.invoke('projects:read-instructions', { projectPath: fixture.homePath, file: 'secret.txt' })).resolves.toMatchObject({ success: false });
+    await expect(fixture.invoke('projects:clone', { repoUrl: '--upload-pack=evil' })).resolves.toMatchObject({ success: false });
+    await expect(fixture.invoke('projects:save-meta', {
+      projects: { 'file:///c:/work': { icon: '🚀', color: '#58a6ff', label: 'Work' } },
+      chats: { 'chat-1': { pinned: true, title: 'Pinned' } },
+    })).resolves.toMatchObject({ success: true });
+    await expect(fixture.invoke('projects:read-instructions', { projectPath: fixture.homePath, file: 'AGENTS.md' })).resolves.toMatchObject({ success: true });
   });
 
   it('persists, masks, edits and deletes models using the existing configuration location', async () => {

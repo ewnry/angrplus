@@ -4,10 +4,17 @@ import { resolve } from 'node:path';
 import { runInContext } from 'node:vm';
 import { JSDOM } from 'jsdom';
 import ts from 'typescript';
+import { buildSync } from 'esbuild';
 
-const preload = ts.transpileModule(readFileSync(resolve('src/customPreload.ts'), 'utf8'), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-}).outputText;
+const preload = buildSync({
+  entryPoints: [resolve('src/customPreload.ts')],
+  bundle: true,
+  write: false,
+  platform: 'browser',
+  target: 'es2020',
+  format: 'cjs',
+  external: ['electron'],
+}).outputFiles[0].text;
 const windows: JSDOM[] = [];
 afterEach(() => { windows.splice(0).forEach((dom) => dom.window.close()); vi.useRealTimers(); });
 
@@ -70,12 +77,17 @@ describe('Claude composer DOM stability', () => {
     const f = fixture();
     const invoke = vi.fn(async (channel: string) => channel === 'plus-channels:status' ? {success:true,show:true,opened:{}} : {success:true});
     Object.assign(f.context, { testChannelInvoke: invoke });
-    runInContext('electron_1.ipcRenderer.invoke = testChannelInvoke', f.context);
+    runInContext('import_electron.ipcRenderer.invoke = testChannelInvoke', f.context);
     await runInContext('showChannelWelcome()', f.context);
     expect(f.document.querySelector('#agy-channel-welcome [role="dialog"]')).not.toBeNull();
-    (f.document.querySelector('#agy-channel-welcome [data-channel="angrplus"]') as HTMLButtonElement).click();
-    await Promise.resolve();
-    expect(invoke).toHaveBeenCalledWith('plus-channels:open', 'angrplus');
+    const links = Array.from(f.document.querySelectorAll<HTMLButtonElement>('#agy-channel-welcome [data-channel]'));
+    expect(links.map(button => button.dataset.channel)).toEqual(['angrplus', 'unixmk', 'bylmen1_Folk', 'ewnry']);
+    expect(f.document.querySelector('#agy-channel-welcome h3')?.textContent).toBe('Наши контрибутеры');
+    for (const button of links) {
+      button.click();
+      await Promise.resolve();
+      expect(invoke).toHaveBeenCalledWith('plus-channels:open', button.dataset.channel);
+    }
     (f.document.querySelector('#agy-channel-welcome .agy-welcome-close') as HTMLButtonElement).click();
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(invoke).toHaveBeenCalledWith('plus-channels:dismiss');
@@ -232,7 +244,7 @@ describe('Claude composer DOM stability', () => {
     f.document.execCommand = vi.fn((_command, _ui, text) => { editable.textContent = text || ''; return true; });
     const create = vi.fn((data) => ({ success: true, revision: { ...data, id: '12345678-1234-1234-1234-123456789abc' }, message: data.text + '\n\n\u2063AGY_REVISION:12345678-1234-1234-1234-123456789abc\u2063' }));
     Object.assign(f.context, { __createRevision: create });
-    runInContext('electron_1.ipcRenderer.invoke = async (channel, data) => channel === "messages:create-revision" ? __createRevision(data) : {success:true,revisions:[]}; nativeControlState = {modelOptions:[],running:false,conversationId:"edit-test"}', f.context);
+    runInContext('import_electron.ipcRenderer.invoke = async (channel, data) => channel === "messages:create-revision" ? __createRevision(data) : {success:true,revisions:[]}; nativeControlState = {modelOptions:[],running:false,conversationId:"edit-test"}', f.context);
     f.morph(); step.querySelector<HTMLButtonElement>('[aria-label="Edit message"]')!.click();
     const textarea = step.querySelector('textarea')!; expect(textarea.value).toBe('Old message'); textarea.value = 'Changed';
     [...step.querySelectorAll<HTMLButtonElement>('form button')].find((button) => button.textContent === 'Cancel')!.click();
@@ -242,6 +254,27 @@ describe('Claude composer DOM stability', () => {
     await vi.waitFor(() => expect(sent).toHaveBeenCalledOnce());
     expect(create).toHaveBeenCalledWith(expect.objectContaining({targetOrdinal:0,originalText:'Old message',text:'Replacement'}));
     expect(undo).not.toHaveBeenCalled(); expect(sent.mock.calls[0][0]).toContain('AGY_REVISION:');
+  });
+
+  it.each(['claude', 'zcode', 'codex'])('keeps one visible tool step in %s and restores activity when it disappears', (theme) => {
+    const f = fixture();
+    f.document.body.className = 'agy-theme-' + theme;
+    const turn = f.document.createElement('div');
+    turn.dataset.turnContent = 'latest';
+    turn.innerHTML = '<button data-testid="thinking-collapsible-trigger" aria-expanded="false">Reading SKILL.md<span>7s</span></button>';
+    f.document.body.append(turn);
+    const step = turn.querySelector('button')!;
+    Object.defineProperty(step, 'getClientRects', {value: () => [step.getBoundingClientRect()]});
+    const sync = theme === 'claude' ? 'syncClaudeActivity()' : theme === 'zcode' ? 'syncZcodeActivity()' : 'syncCodexActivity()';
+    runInContext('nativeControlState = {modelOptions: [], running: true, conversationId: "test"}', f.context);
+    runInContext(sync, f.context);
+    const status = '#agy-response-activity,#agy-zcode-activity,#agy-codex-activity';
+    expect(turn.querySelector(status)).toBeNull();
+    expect(step.textContent).toBe('Reading SKILL.md7s');
+    step.remove();
+    runInContext(sync, f.context);
+    expect(turn.querySelectorAll(status)).toHaveLength(1);
+    runInContext('nativeControlState.running = false; ' + sync, f.context);
   });
 
   it('keeps one original sprite strip alive across DOM updates and removes it at completion', () => {
@@ -340,7 +373,7 @@ describe('Claude composer DOM stability', () => {
     expect(f.document.querySelectorAll('#agy-new-chat-welcome')).toHaveLength(1);
     expect(f.document.getElementById('antigravity.agentSidePanelInputBox')).toBe(editor);
     expect(row.querySelector('[data-agy-row-status] svg')).toBe(status);
-    expect(f.document.querySelector('#agy-sidebar-more summary svg')).toBeTruthy();
+    expect(f.document.querySelector('#agy-sidebar-more summary svg, #agy-sidebar-more summary .agy-cds-icon')).toBeTruthy();
   });
 
   it('opens the native file input directly, without opening Add context', () => {
@@ -412,6 +445,8 @@ describe('Claude composer DOM stability', () => {
     f.morph();
     expect(f.document.getElementById('agy-project-folder-name')!.textContent).toBe('<img src=x onerror=alert(1)>');
     expect(f.document.querySelector('#agy-project-folder-name img')).toBeNull();
+    expect(f.document.querySelector('#agy-claude-composer-footer .agy-composer-footer-left #agy-claude-project-pills')).not.toBeNull();
+    expect(f.document.querySelector('#antigravity\\.agentSidePanelInputBox #agy-btn-attach')).not.toBeNull();
     f.document.querySelector('[data-testid="virtuoso-item-list"]')!.append(f.document.createElement('article'));
     f.morph();
     expect(f.document.getElementById('agy-claude-project-pills')).toBeNull();
@@ -585,5 +620,63 @@ describe('Claude workspace environment controls', () => {
     runInContext('syncEnvironmentControl()',f.context);expect(pill.textContent).toBe('New Worktree');f.document.getElementById('agy-project-branch-btn')!.click();expect(choose).toHaveBeenCalledOnce();
     branch.remove();runInContext('syncEnvironmentControl()',f.context);expect(f.document.getElementById('agy-project-branch-btn')).toBeNull();
     f.document.body.classList.remove('agy-theme-claude');runInContext('syncEnvironmentControl()',f.context);expect(dialog.hasAttribute('data-agy-workspace-popup')).toBe(false);
+  });
+});
+
+describe('Theme switching, sidebar sync, and Codex UI mode', () => {
+  it('defaults away from sticky cowork, renders Code and Cowork pills, initializes context ring SVG, and preserves sidebar items', () => {
+    const f = fixture();
+    const nav = f.document.createElement('div');
+    nav.setAttribute('role', 'navigation');
+    nav.setAttribute('aria-label', 'Sidebar');
+    nav.innerHTML = '<div><button data-testid="history-button">History</button><div data-testid="project-header" data-project-label="C:\\repo\\app"><span class="truncate">app</span></div><div data-testid="conversation-row-sidebar"><span class="truncate">Chat 1</span></div></div>';
+    f.document.body.prepend(nav);
+
+    f.morph();
+    const header = f.document.getElementById('agy-claude-sidebar-header')!;
+    const modeLabels = Array.from(header.querySelectorAll('.agy-mode-pill span')).map((s) => s.textContent?.trim());
+    expect(modeLabels).toEqual(['Cowork', 'Code']);
+    expect(runInContext('agyCurrentMode', f.context)).toBe('code');
+
+    const ctxBtn = f.document.getElementById('agy-pill-context')!;
+    expect(ctxBtn.querySelector('svg.agy-context-ring')).not.toBeNull();
+    expect(ctxBtn.textContent?.trim()).toBe('');
+
+    expect(nav.querySelector('[data-agy-native-navigation]')).toBeNull();
+    expect(nav.querySelectorAll('.agy-chat-plus-btn')).toHaveLength(1);
+
+    const mutations: MutationRecord[] = [];
+    const observer = new f.dom.window.MutationObserver((list) => mutations.push(...list));
+    observer.observe(f.document.body, { childList: true, subtree: true, attributes: true, characterData: true });
+    for (let i = 0; i < 5; i++) f.morph();
+    observer.disconnect();
+    expect(mutations).toHaveLength(0);
+  });
+
+  it('switches cleanly between Codex Desktop, Claude Desktop, and Antigravity default without leftover elements', async () => {
+    const f = fixture();
+    await runInContext('applyInterfaceTheme("codex", false)', f.context);
+    expect(f.document.body.classList.contains('agy-theme-codex')).toBe(true);
+    expect(f.document.body.classList.contains('agy-theme-claude')).toBe(false);
+    expect(f.document.getElementById('agy-codex-nav-rail')).not.toBeNull();
+    expect(f.document.getElementById('agy-codex-composer-footer')).not.toBeNull();
+    expect(f.document.getElementById('agy-codex-welcome')).not.toBeNull();
+
+    await runInContext('applyInterfaceTheme("claude", false)', f.context);
+    expect(f.document.body.classList.contains('agy-theme-claude')).toBe(true);
+    expect(f.document.body.classList.contains('agy-theme-codex')).toBe(false);
+    expect(f.document.getElementById('agy-codex-nav-rail')).toBeNull();
+    expect(f.document.getElementById('agy-claude-sidebar-header') || f.document.getElementById('agy-claude-composer-footer')).not.toBeNull();
+    expect(f.document.querySelector('main')?.hasAttribute('data-agy-chat-titlebar-slot')).toBe(false);
+    expect(f.document.querySelector('.agy-enter-btn')).not.toBeNull();
+
+    await runInContext('applyInterfaceTheme("antigravity", false)', f.context);
+    expect(f.document.body.classList.contains('agy-theme-claude')).toBe(false);
+    expect(f.document.body.classList.contains('agy-theme-codex')).toBe(false);
+    expect(f.document.getElementById('agy-claude-composer-footer')).toBeNull();
+    expect(f.document.getElementById('agy-codex-composer-footer')).toBeNull();
+    expect(f.document.body.classList.contains('agy-theme-antigravity-flatnew')).toBe(false);
+    expect(f.document.getElementById('agy-shared-ui-styles')).toBeNull();
+    expect(f.document.querySelector('.agy-enter-btn')).toBeNull();
   });
 });
